@@ -1,6 +1,6 @@
 {
   "name": "satisfactory-control-room",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "private": true,
   "description": "Локальный пульт администрирования Satisfactory",
   "type": "module",
@@ -32,10 +32,30 @@
     "appId": "ru.spbmaker.satisfactory-control",
     "electronVersion": "45.7.0",
     "productName": "Satisfactory Control Room",
-    "directories": { "output": "release" },
-    "files": ["dist/**/*", "electron/**/*", "lib/**/*", "package.json"],
-    "extraResources": [{ "from": "saved-games-origin", "to": "saved-games-origin" }, { "from": "server-profile.json", "to": "server-profile.json" }],
-    "win": { "target": "portable" },
-    "portable": { "artifactName": "Satisfactory-Control-Room-${version}.exe" }
+    "directories": {
+      "output": "release"
+    },
+    "files": [
+      "dist/**/*",
+      "electron/**/*",
+      "lib/**/*",
+      "package.json"
+    ],
+    "extraResources": [
+      {
+        "from": "saved-games-origin",
+        "to": "saved-games-origin"
+      },
+      {
+        "from": "server-profile.json",
+        "to": "server-profile.json"
+      }
+    ],
+    "win": {
+      "target": "portable"
+    },
+    "portable": {
+      "artifactName": "Satisfactory-Control-Room-${version}.exe"
+    }
   }
 }
