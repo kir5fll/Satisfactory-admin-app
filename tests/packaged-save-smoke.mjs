@@ -15,7 +15,17 @@ try {
   assert.equal(summary.mapObjects.length, 58269);
   assert.ok(summary.mapObjects.every(item => Number.isFinite(item.heading)));
   await assert.rejects(service.invoke('updateServer', { confirmation: 'CONFIRM' }), /только чтения/);
-  console.log(JSON.stringify({ packagedWorker: true, electron: process.versions.electron, objects: summary.objectCount, circuits: summary.power.circuits.length, mutationsBlocked: true }));
+  const target = summary.mapObjects.find(item => item.position);
+  const shifted = { x: target.position.x + 1000, y: target.position.y, z: target.position.z };
+  const change = await service.invoke('editObject', { id: target.id, position: shifted });
+  assert.equal(change.dirty, true);
+  assert.equal(change.item.id, target.id);
+  assert.equal(change.item.position.x, shifted.x);
+  assert.ok(Array.isArray(change.power.circuits));
+  assert.equal((await service.invoke('getObject', { id: target.id })).position.x, shifted.x);
+  const payloadKb = Math.round(JSON.stringify(change).length / 1024);
+  assert.ok(payloadKb < 2048, `one edit returns ${payloadKb} KB`);
+  console.log(JSON.stringify({ packagedWorker: true, electron: process.versions.electron, objects: summary.objectCount, circuits: summary.power.circuits.length, mutationsBlocked: true, editPayloadKb: payloadKb }));
   app.exit(0);
 } catch (error) { console.error(error); app.exit(1); }
 });
