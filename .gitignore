@@ -12,3 +12,4 @@ connection.bin
 !.env.example
 *.sav
 *.log
+/release-build/
