@@ -1,4 +1,4 @@
-import { app, BrowserWindow, ipcMain, dialog, safeStorage } from 'electron';
+import { app, BrowserWindow, ipcMain, dialog, safeStorage, shell } from 'electron';
 import path from 'node:path';
 import fs from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
@@ -19,9 +19,18 @@ app.whenReady().then(() => {
     if (!safeStorage.isEncryptionAvailable()) throw new Error('Защищённое хранилище Windows недоступно. Пароли не сохранены.');
     await fs.writeFile(settingsPath, safeStorage.encryptString(JSON.stringify(settings)));
   }
+  // Ссылка на подложку — не секрет: путь лежит рядом с шифрованными настройками подключения в обычном JSON.
+  const basemapPath = path.join(app.getPath('userData'), 'basemap.json');
+  async function readBasemap() {
+    try { return JSON.parse(await fs.readFile(basemapPath, 'utf8')).file || ''; }
+    catch (error) { if (error.code === 'ENOENT') return ''; throw new Error('Не удалось прочитать путь к подложке.'); }
+  }
+  async function storeBasemap(file) { await fs.writeFile(basemapPath, JSON.stringify({ file })); }
   const service = createService({
     root: app.isPackaged ? process.resourcesPath : path.resolve(here, '..'),
-    development, outputDirectory: app.getPath('documents'), readSettings, storeSettings,
+    development, outputDirectory: app.getPath('documents'), readSettings, storeSettings, readBasemap, storeBasemap,
+    chooseBasemap: async () => { const result = await dialog.showOpenDialog(window, { title: 'Подложка FICSIT Atlas', filters: [{ name: 'FICSIT Atlas PMTiles', extensions: ['pmtiles'] }], properties: ['openFile'] }); return result.canceled ? null : result.filePaths[0]; },
+    openBasemapSite: () => shell.openExternal('https://ficsit-atlas.com'),
     chooseOpen: async () => { const result = await dialog.showOpenDialog(window, { filters: [{ name: 'Satisfactory save', extensions: ['sav'] }], properties: ['openFile'] }); return result.canceled ? null : result.filePaths[0]; },
     chooseExport: async (name, extension) => { const result = await dialog.showSaveDialog(window, { defaultPath: path.join(app.getPath('documents'), name), filters: [{ name: extension.toUpperCase(), extensions: [extension] }] }); return result.canceled ? null : result.filePath; },
     notify: value => window?.webContents.send('control:progress', value),
