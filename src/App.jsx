@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Activity, ArrowDownToLine, ArrowUpRight, Box, Check, ChevronRight, CircuitBoard, Cpu, Crosshair, FileArchive, FolderOpen, Gauge, HardDrive, Layers, LockKeyhole, Map as MapIcon, Minus, Move, Network, Plus, RefreshCw, Search, Server, Settings, ShieldCheck, Terminal, Users, X, Zap } from 'lucide-react';
 import { invoke } from './bridge.js';
 
@@ -8,15 +8,29 @@ const bytes = n => Number.isFinite(n) ? `${fmt(n / 1024 ** 3)} ГБ` : '—';
 const short = name => name?.split('.').at(-1)?.replace(/^Build_/, '').replace(/_C$/, '') || 'Объект';
 const time = value => value ? new Date(value).toLocaleTimeString('ru-RU') : 'не запрашивалось';
 const isMapStructure = point => /Foundation|Ramp|Wall|Pillar|Beam|Fence|Roof|Conveyor|Pipeline|RailroadTrack/.test(point.typePath);
-function mapSymbol(point, scale) {
-  if (isMapStructure(point)) {
-    const width = Math.max(4, Math.min(20, 800 * scale));
-    return { structure: true, width, height: /Wall|Beam|Fence|Conveyor|Pipeline|RailroadTrack/.test(point.typePath) ? 2 : width };
+const THIN_STRUCTURES = /Wall|Beam|Fence|Conveyor|Pipeline|RailroadTrack/;
+const GENERATORS = /Generator/;
+const EMPTY_EDGES = [];
+
+// Символ считается один раз при загрузке сохранения: в кадре остаются только арифметика и пути.
+// kind: 0 — узел электрооборудования (круг), 1 — генератор (квадрат оранжевый), 2 — прочее (квадрат бирюзовый).
+function mapGeometry(points) {
+  const structures = [], others = [];
+  for (const point of points) {
+    const position = point.position;
+    if (!position) continue;
+    const path = point.typePath || '', heading = point.heading || 0;
+    if (isMapStructure(point)) { structures.push({ id: point.id, x: position.x, y: position.y, thin: THIN_STRUCTURES.test(path), cos: Math.cos(heading), sin: Math.sin(heading) }); continue; }
+    const power = point.category === 'power';
+    others.push({ id: point.id, x: position.x, y: position.y, kind: power ? (GENERATORS.test(path) ? 1 : 0) : 2, cos: Math.cos(heading), sin: Math.sin(heading) });
   }
-  if (point.category === 'power' && !/Generator/.test(point.typePath)) return { radius: 3.5 };
-  const size = Math.max(7, Math.min(22, 1000 * scale));
-  return { width: size, height: size };
+  return { structures, others };
 }
+
+const mark = (path, cx, cy, halfWidth, halfHeight, cosine, sine) => {
+  const dx = halfWidth * cosine, dy = halfWidth * sine, ex = -halfHeight * sine, ey = halfHeight * cosine;
+  path.moveTo(cx + dx + ex, cy + dy + ey); path.lineTo(cx - dx + ex, cy - dy + ey); path.lineTo(cx - dx - ex, cy - dy - ey); path.lineTo(cx + dx - ex, cy + dy - ey); path.closePath();
+};
 
 function Metric({ icon: Icon, title, value, detail, percent, accent }) {
   return <section className={`metric ${accent ? 'accent' : ''}`}><div className="metric-label"><Icon size={16} />{title}</div><div className="metric-value">{value}</div><div className="metric-detail">{detail}</div>{Number.isFinite(percent) && <div className="meter"><span style={{ width: `${Math.min(100, Math.max(0, percent))}%` }} /></div>}</section>;
@@ -43,47 +57,84 @@ function MapCanvas({ points, objects, edges, selected, onSelect, view, panning, 
     if (drag.current?.frame !== null && drag.current?.frame !== undefined) cancelAnimationFrame(drag.current.frame);
     drag.current = null;
   }, [panning]);
-  const ordered = useMemo(() => [...points.filter(isMapStructure), ...points.filter(point => !isMapStructure(point))], [points]);
-  useEffect(() => {
-    const element = canvas.current;
-    function draw() {
-      const rect = element.getBoundingClientRect(), ratio = window.devicePixelRatio || 1;
-      element.width = rect.width * ratio; element.height = rect.height * ratio;
-      const context = element.getContext('2d'); context.scale(ratio, ratio);
-      const [vx, vy, vw, vh] = view.split(' ').map(Number);
-      const scale = Math.min(rect.width / vw, rect.height / vh), ox = (rect.width - vw * scale) / 2, oy = (rect.height - vh * scale) / 2;
-      const x = value => (value - vx) * scale + ox, y = value => (value - vy) * scale + oy;
-      projection.current = { scale, ox, oy, vx, vy };
-      context.strokeStyle = '#36515c'; context.lineWidth = .5; const step = vw / 16;
-      for (let gx = Math.floor(vx / step) * step; gx < vx + vw; gx += step) { context.beginPath(); context.moveTo(x(gx), 0); context.lineTo(x(gx), rect.height); context.stroke(); }
-      for (let gy = Math.floor(vy / step) * step; gy < vy + vh; gy += step) { context.beginPath(); context.moveTo(0, y(gy)); context.lineTo(rect.width, y(gy)); context.stroke(); }
-      const index = new Map(objects.map(object => [object.id, object]));
-      function building(point) {
-        const px = x(point.position.x), py = y(point.position.y);
-        if (px < -24 || py < -24 || px > rect.width + 24 || py > rect.height + 24) return;
-        const symbol = mapSymbol(point, scale);
-        context.save(); context.translate(px, py); context.rotate(point.heading || 0);
-        context.lineWidth = 1;
-        context.fillStyle = symbol.structure ? '#84b6b533' : point.category === 'power' ? '#f5b35e' : '#84b6b5';
-        context.strokeStyle = symbol.structure ? '#84b6b5' : '#17242b';
-        if (symbol.radius) {
-          context.beginPath(); context.arc(0, 0, symbol.radius, 0, Math.PI * 2); context.fill(); context.stroke();
-        } else {
-          context.fillRect(-symbol.width / 2, -symbol.height / 2, symbol.width, symbol.height);
-          context.strokeRect(-symbol.width / 2, -symbol.height / 2, symbol.width, symbol.height);
-        }
-        context.restore();
-      }
-      for (const point of ordered) if (isMapStructure(point)) building(point);
-      context.strokeStyle = '#e9ad5877'; context.lineWidth = 1;
-      for (const edge of edges) { const a = index.get(edge.from)?.position, b = index.get(edge.to)?.position; if (a && b) { context.beginPath(); context.moveTo(x(a.x), y(a.y)); context.lineTo(x(b.x), y(b.y)); context.stroke(); } }
-      for (const point of ordered) if (!isMapStructure(point)) building(point);
-      const picked = index.get(selected);
-      if (picked?.position) { context.strokeStyle = '#ffffff'; context.lineWidth = 2; context.beginPath(); context.arc(x(picked.position.x), y(picked.position.y), 7, 0, Math.PI * 2); context.stroke(); }
+  const queued = useRef(null);
+  const state = useRef(null);
+  const geometry = useMemo(() => mapGeometry(points), [points]);
+  const scene = useMemo(() => {
+    const index = new Map(objects.map(object => [object.id, object])), wires = [];
+    for (const edge of edges) { const a = index.get(edge.from)?.position, b = index.get(edge.to)?.position; if (a && b) wires.push(a.x, a.y, b.x, b.y); }
+    return { index, wires };
+  }, [objects, edges]);
+  const draw = useCallback(() => {
+    const element = canvas.current, snapshot = state.current;
+    if (!element || !snapshot) return;
+    const rect = element.getBoundingClientRect(), ratio = window.devicePixelRatio || 1;
+    const width = Math.max(1, Math.round(rect.width * ratio)), height = Math.max(1, Math.round(rect.height * ratio));
+    if (element.width !== width || element.height !== height) { element.width = width; element.height = height; }
+    const context = element.getContext('2d');
+    context.setTransform(ratio, 0, 0, ratio, 0, 0);
+    context.clearRect(0, 0, rect.width, rect.height);
+    const [vx, vy, vw, vh] = snapshot.view.split(' ').map(Number);
+    const scale = Math.min(rect.width / vw, rect.height / vh), ox = (rect.width - vw * scale) / 2, oy = (rect.height - vh * scale) / 2;
+    const x = value => (value - vx) * scale + ox, y = value => (value - vy) * scale + oy;
+    projection.current = { scale, ox, oy, vx, vy };
+    const step = vw / 16, grid = new Path2D();
+    for (let gx = Math.floor(vx / step) * step; gx < vx + vw; gx += step) { grid.moveTo(x(gx), 0); grid.lineTo(x(gx), rect.height); }
+    for (let gy = Math.floor(vy / step) * step; gy < vy + vh; gy += step) { grid.moveTo(0, y(gy)); grid.lineTo(rect.width, y(gy)); }
+    context.strokeStyle = '#36515c'; context.lineWidth = .5; context.stroke(grid);
+    const box = Math.max(4, Math.min(20, 800 * scale)) / 2, plain = Math.max(7, Math.min(22, 1000 * scale)) / 2, limit = 24;
+    // Skia красит пятьдесят тысяч повёрнутых четырёхугольников десять секунд, а столько же rect() одним путём — пятнадцать миллисекунд.
+    // Поворот остаётся только там, где он ещё читается: символ крупнее десяти пикселей, а таких в кадре сотни.
+    const rotateStructures = box > 5, rotateOthers = plain > 5;
+    const structures = new Path2D(), nodes = new Path2D(), generators = new Path2D(), others = new Path2D();
+    for (const item of snapshot.geometry.structures) {
+      const px = x(item.x), py = y(item.y);
+      if (px < -limit || py < -limit || px > rect.width + limit || py > rect.height + limit) continue;
+      const half = item.thin ? 1 : box;
+      if (rotateStructures) mark(structures, px, py, box, half, item.cos, item.sin);
+      else structures.rect(px - box, py - half, box * 2, half * 2);
     }
-    const observer = new ResizeObserver(draw); observer.observe(element); draw(); return () => observer.disconnect();
-  }, [ordered, objects, edges, selected, view]);
-  return <canvas ref={canvas} role="img" aria-label="Карта построек из сохранения, вид сверху. Объект можно выбрать также в списке." onPointerDown={event => {
+    const wires = new Path2D();
+    for (let i = 0; i < snapshot.wires.length; i += 4) {
+      const ax = x(snapshot.wires[i]), ay = y(snapshot.wires[i + 1]), bx = x(snapshot.wires[i + 2]), by = y(snapshot.wires[i + 3]);
+      if ((ax < -limit && bx < -limit) || (ay < -limit && by < -limit) || (ax > rect.width + limit && bx > rect.width + limit) || (ay > rect.height + limit && by > rect.height + limit)) continue;
+      wires.moveTo(ax, ay); wires.lineTo(bx, by);
+    }
+    for (const item of snapshot.geometry.others) {
+      const px = x(item.x), py = y(item.y);
+      if (px < -limit || py < -limit || px > rect.width + limit || py > rect.height + limit) continue;
+      if (!item.kind) { nodes.moveTo(px + 3.5, py); nodes.arc(px, py, 3.5, 0, Math.PI * 2); }
+      else if (item.kind === 1) mark(generators, px, py, plain, plain, item.cos, item.sin);
+      else if (rotateOthers) mark(others, px, py, plain, plain, item.cos, item.sin);
+      else others.rect(px - plain, py - plain, plain * 2, plain * 2);
+    }
+    context.lineWidth = 1;
+    context.strokeStyle = '#e9ad5877'; context.stroke(wires);
+    context.fillStyle = '#84b6b533'; context.fill(structures); context.strokeStyle = '#84b6b5'; context.stroke(structures);
+    context.fillStyle = '#f5b35e'; context.fill(nodes); context.strokeStyle = '#17242b'; context.stroke(nodes);
+    context.fill(generators); context.stroke(generators);
+    context.fillStyle = '#84b6b5'; context.fill(others); context.stroke(others);
+    const picked = snapshot.index.get(snapshot.selected)?.position;
+    if (picked) { context.strokeStyle = '#ffffff'; context.lineWidth = 2; context.beginPath(); context.arc(x(picked.x), y(picked.y), 7, 0, Math.PI * 2); context.stroke(); }
+  }, []);
+  const paint = useCallback(() => {
+    if (queued.current !== null) return;
+    queued.current = requestAnimationFrame(() => { queued.current = null; draw(); });
+  }, [draw]);
+  useEffect(() => {
+    state.current = { geometry, wires: scene.wires, index: scene.index, selected, view };
+    paint();
+  });
+  useEffect(() => {
+    const element = canvas.current, observer = new ResizeObserver(paint);
+    observer.observe(element);
+    return () => { observer.disconnect(); if (queued.current !== null) cancelAnimationFrame(queued.current); queued.current = null; };
+  }, [paint]);
+  useEffect(() => () => {
+    if (drag.current?.frame !== null && drag.current?.frame !== undefined) cancelAnimationFrame(drag.current.frame);
+    drag.current = null;
+  }, [panning]);
+  return <canvas ref={canvas} data-view={view} role="img" aria-label="Карта построек из сохранения, вид сверху. Объект можно выбрать также в списке." onPointerDown={event => {
     if (!panning || event.button !== 0 || !event.isPrimary || !projection.current) return;
     event.preventDefault();
     drag.current = { id: event.pointerId, x: event.clientX, y: event.clientY, scale: projection.current.scale, dx: 0, dy: 0, frame: null };
@@ -97,18 +148,20 @@ function MapCanvas({ points, objects, edges, selected, onSelect, view, panning, 
     if (gesture.frame === null) gesture.frame = requestAnimationFrame(() => flushDrag(gesture));
   }} onPointerUp={finishDrag} onPointerCancel={finishDrag} onLostPointerCapture={finishDrag} onClick={event => {
     if (panning) return;
-    const p = projection.current; if (!p) return;
-    const rect = canvas.current.getBoundingClientRect(); const px = event.clientX - rect.left, py = event.clientY - rect.top;
+    const p = projection.current, snapshot = state.current; if (!p || !snapshot) return;
+    const rect = canvas.current.getBoundingClientRect(), px = event.clientX - rect.left, py = event.clientY - rect.top;
+    const box = Math.max(4, Math.min(20, 800 * p.scale)) / 2, plain = Math.max(7, Math.min(22, 1000 * p.scale)) / 2;
     let nearest, distance = 100;
-    for (let i = ordered.length - 1; i >= 0; i--) {
-      const point = ordered[i];
-      const dx = px - ((point.position.x - p.vx) * p.scale + p.ox), dy = py - ((point.position.y - p.vy) * p.scale + p.oy);
-      const symbol = mapSymbol(point, p.scale), angle = point.heading || 0, cosine = Math.cos(angle), sine = Math.sin(angle);
-      const localX = dx * cosine + dy * sine, localY = -dx * sine + dy * cosine, d = dx * dx + dy * dy;
-      const hit = symbol.radius ? d <= (symbol.radius + 2) ** 2 : Math.abs(localX) <= symbol.width / 2 + 2 && Math.abs(localY) <= symbol.height / 2 + 2;
-      if (hit) { onSelect?.(point.id); return; }
-      if (d < distance) { nearest = point; distance = d; }
-    }
+    const pick = (item, halfWidth, halfHeight, radius) => {
+      const dx = px - ((item.x - p.vx) * p.scale + p.ox), dy = py - ((item.y - p.vy) * p.scale + p.oy), d = dx * dx + dy * dy;
+      const hit = radius ? d <= (radius + 2) ** 2 : Math.abs(dx * item.cos + dy * item.sin) <= halfWidth + 2 && Math.abs(-dx * item.sin + dy * item.cos) <= halfHeight + 2;
+      if (hit) { onSelect?.(item.id); return true; }
+      if (d < distance) { nearest = item; distance = d; }
+      return false;
+    };
+    const { structures, others } = snapshot.geometry;
+    for (let i = others.length - 1; i >= 0; i -= 1) if (pick(others[i], plain, plain, others[i].kind ? 0 : 3.5)) return;
+    for (let i = structures.length - 1; i >= 0; i -= 1) if (pick(structures[i], box, structures[i].thin ? 1 : box, 0)) return;
     if (nearest) onSelect?.(nearest.id);
   }} />;
 }
@@ -120,16 +173,16 @@ function WorldMap({ objects = [], edges = [], selected, onSelect, large = false 
   const [filter, setFilter] = useState('all');
   const points = useMemo(() => objects.filter(o => o.position && (filter === 'all' || (filter === 'power' ? o.category === 'power' : o.category !== 'power'))), [objects, filter]);
   const bounds = useMemo(() => {
-    if (!points.length) return { x: -50000, y: -50000, w: 100000, h: 100000 };
-    const xs = points.map(o => o.position.x), ys = points.map(o => o.position.y);
-    const x = Math.min(...xs), y = Math.min(...ys), w = Math.max(10000, Math.max(...xs) - x), h = Math.max(10000, Math.max(...ys) - y);
-    const size = Math.max(w, h) * 1.16;
-    return { x: x + w / 2 - size / 2, y: y + h / 2 - size / 2, w: size, h: size };
+    let low = Infinity, high = -Infinity, left = Infinity, right = -Infinity;
+    for (const point of points) { const position = point.position; if (!position) continue; if (position.x < low) low = position.x; if (position.x > high) high = position.x; if (position.y < left) left = position.y; if (position.y > right) right = position.y; }
+    if (!Number.isFinite(low)) return { x: -50000, y: -50000, w: 100000, h: 100000 };
+    const w = Math.max(10000, high - low), h = Math.max(10000, right - left), size = Math.max(w, h) * 1.16;
+    return { x: low + w / 2 - size / 2, y: left + h / 2 - size / 2, w: size, h: size };
   }, [points]);
   const view = `${bounds.x + bounds.w * (1 - 1 / zoom) / 2 + pan[0]} ${bounds.y + bounds.h * (1 - 1 / zoom) / 2 + pan[1]} ${bounds.w / zoom} ${bounds.h / zoom}`;
   return <div className={`world-map ${large ? 'large' : ''} ${panning ? 'panning' : ''}`}>
     <div className="map-caption"><span><span className="live-dot orange" />КООРДИНАТЫ СОХРАНЕНИЯ</span><span>{fmt(points.length)} объектов</span></div>
-    <MapCanvas points={points} objects={objects} edges={filter === 'buildings' ? [] : edges} selected={selected} onSelect={onSelect} view={view} panning={panning} onPan={(dx, dy) => setPan(([x, y]) => [x + dx, y + dy])} />
+    <MapCanvas points={points} objects={objects} edges={filter === 'buildings' ? EMPTY_EDGES : edges} selected={selected} onSelect={onSelect} view={view} panning={panning} onPan={(dx, dy) => setPan(([x, y]) => [x + dx, y + dy])} />
     {!points.length && <div className="map-empty">Откройте сохранение, чтобы увидеть постройки</div>}
     <div className="map-bottom"><div className="map-legend"><span><i />Постройки</span><span><i className="power" />Электрооборудование</span></div><span>{panning ? 'Перемещение · удерживайте левую кнопку мыши' : 'Условные обозначения · вид сверху'}</span></div>
     <div className="map-tools"><button aria-label="Увеличить карту" onClick={() => setZoom(z => Math.min(30, z * 1.5))}><Plus size={17} /></button><button aria-label="Уменьшить карту" onClick={() => setZoom(z => Math.max(.5, z / 1.5))}><Minus size={17} /></button><button aria-label="Показать всю карту" onClick={() => { setZoom(1); setPan([0, 0]); }}><Move size={16} /></button><button aria-label="Перемещать карту мышью" title="Перемещать карту левой кнопкой мыши" aria-pressed={panning} onClick={() => setPanning(value => !value)}><Crosshair size={16} /></button></div>
@@ -202,7 +255,12 @@ export default function App() {
     });
   }
   async function edit() {
-    await run('Изменяю локальную копию', async () => { setSave(await invoke('editObject', { id: selected, position: object.position ? Object.fromEntries(Object.entries(position).map(([key, value]) => [key, Number(value)])) : undefined, properties })); success('Изменения внесены в локальную копию. Экспортируйте новый .sav, чтобы сохранить их.'); });
+    await run('Изменяю локальную копию', async () => {
+      const change = await invoke('editObject', { id: selected, position: object.position ? Object.fromEntries(Object.entries(position).map(([key, value]) => [key, Number(value)])) : undefined, properties });
+      // Правка не меняет состав слоя, поэтому пересобираем только слой: полный summary — двадцать мегабайт на каждое нажатие.
+      setSave(current => current && ({ ...current, dirty: change.dirty, power: change.power, mapObjects: current.mapObjects.map(point => point.id === change.item?.id ? change.item : point) }));
+      success('Изменения внесены в локальную копию. Экспортируйте новый .sav, чтобы сохранить их.');
+    });
   }
   async function exportFile(kind) {
     await run('Экспортирую копию', async () => { const result = await invoke(kind); if (result) success(`Новый файл записан: ${result.name}`); });
