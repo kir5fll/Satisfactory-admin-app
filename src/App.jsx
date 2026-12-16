@@ -143,6 +143,8 @@ function MapCanvas({ points, objects, edges, selected, onSelect, view, panning, 
       const amount = (event.deltaY || event.deltaX) * unit;
       if (event.ctrlKey) return snapshot.onPan(0, amount / p.scale);
       if (event.shiftKey) return snapshot.onPan(amount / p.scale, 0);
+      // Тачпад отдаёт горизонтальный жест без deltaY: масштабировать от него странно, поэтому просто сдвигаем карту.
+      if (!event.deltaY) return snapshot.onPan(event.deltaX * unit / p.scale, 0);
       const next = Math.max(.5, Math.min(30, snapshot.zoom * Math.exp(-amount * .002)));
       const px = event.clientX - rect.left, py = event.clientY - rect.top;
       const wx = p.vx + (px - p.ox) / p.scale, wy = p.vy + (py - p.oy) / p.scale;
