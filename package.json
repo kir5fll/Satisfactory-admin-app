@@ -45,10 +45,6 @@
       {
         "from": "saved-games-origin",
         "to": "saved-games-origin"
-      },
-      {
-        "from": "server-profile.json",
-        "to": "server-profile.json"
       }
     ],
     "win": {
