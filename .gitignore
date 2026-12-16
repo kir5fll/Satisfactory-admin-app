@@ -1,0 +1,14 @@
+/artefacts/
+/node_modules/
+/dist/
+/release/
+/runtime-build/
+/test-output/
+/saved-games-origin/
+/server-profile.json
+connection.bin
+.env
+.env.*
+!.env.example
+*.sav
+*.log
