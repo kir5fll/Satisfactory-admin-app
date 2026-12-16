@@ -260,6 +260,16 @@ try {
     assert.ok(shifted.view[0] > back.view[0], 'Shift+wheel must move the view to the right');
     assert.ok(Math.abs(report.shiftWheel.shiftPx - 300) <= 2, `Shift+wheel moved the view by ${report.shiftWheel.shiftPx} screen px instead of the wheel delta`);
     await wheel(-300, 8);
+    const beforeSide = await readView();
+    await cdp('Input.dispatchMouseEvent', { type: 'mouseWheel', x: anchor.x, y: anchor.y, deltaX: 150, deltaY: 0, modifiers: 0, clickCount: 0 });
+    await settled();
+    const side = await readView();
+    report.sideScroll = { before: beforeSide.view, after: side.view, shiftPx: Math.round((side.view[0] - beforeSide.view[0]) * screenScale(beforeSide.view, beforeSide.box)) };
+    assert.equal(side.view[1], beforeSide.view[1], 'a horizontal gesture without deltaY must not move the map vertically');
+    assert.equal(side.view[2], beforeSide.view[2], 'a horizontal gesture without deltaY must not change the map scale');
+    assert.ok(Math.abs(report.sideScroll.shiftPx - 150) <= 2, `a horizontal gesture moved the view by ${report.sideScroll.shiftPx} screen px instead of its delta`);
+    await cdp('Input.dispatchMouseEvent', { type: 'mouseWheel', x: anchor.x, y: anchor.y, deltaX: -150, deltaY: 0, modifiers: 0, clickCount: 0 });
+    await settled();
     await wheel(-100, 0);
     report.wheelEvents = await evaluate('window.__wheel');
     report.pageZoomAfterCtrlWheel = window.webContents.getZoomFactor();
