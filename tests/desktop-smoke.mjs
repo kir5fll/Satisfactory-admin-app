@@ -18,6 +18,9 @@ const hash = buffer => crypto.createHash('sha256').update(buffer).digest('hex');
 const profileDirectory = path.join(output, mapSelection ? 'map-selection-profile' : mapPan ? 'map-pan-profile' : mapInput ? 'map-input-profile' : mapWheel ? 'map-wheel-profile' : mapFixture ? 'map-fixture-profile' : 'desktop-profile');
 await fs.mkdir(profileDirectory, { recursive: true });
 app.setPath('userData', profileDirectory);
+// Окно теста перекрывается другими, а скрытое окно Chromium перестаёт выдавать кадры — пиксельные проверки повисают на устаревшем рисунке.
+app.commandLine.appendSwitch('disable-backgrounding-occluded-windows');
+app.commandLine.appendSwitch('disable-renderer-backgrounding');
 const before = hash(await fs.readFile(original));
 await fs.writeFile(path.join(output, 'runtime-start.json'), JSON.stringify({ electron: process.versions.electron, argv: process.argv, resources: process.resourcesPath }));
 app.whenReady().then(async () => {
@@ -182,6 +185,9 @@ try {
     await clickAt(0, 0);
     await wait(`()=>document.querySelector('.inspector .path-text')?.textContent===${JSON.stringify(anchor)}`, 'the anchor is back at its original screen point');
     assert.ok(await settled(), 'The map canvas is still repainting after the reverse drag');
+    // Кадры рисуются по requestAnimationFrame: если окно перекрыто, Chromium их не выдаёт, и пиксельная проверка сравнивает устаревший рисунок.
+    const frames = await evaluate('new Promise(resolve=>{let count=0;const timer=setTimeout(()=>resolve(count),300);const step=()=>{count+=1;requestAnimationFrame(step);};requestAnimationFrame(step);})');
+    assert.ok(frames > 3, `The window produced only ${frames} animation frames in 300 ms, so pixel comparisons are meaningless`);
     const residual = await drift();
     assert.ok(residual.changed < residual.total * .01, `The round trip leaves ${residual.changed} of ${residual.total} pixels different: ${JSON.stringify(residual)}`);
     await screenshot('map-pan.png');
