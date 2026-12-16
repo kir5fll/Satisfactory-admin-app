@@ -4,6 +4,7 @@ import path from 'node:path';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import { createService } from '../lib/service.mjs';
+import { fixtureColor, viewport, writeFixturePmtiles } from './pmtiles-fixture.mjs';
 
 const root = path.resolve('.');
 const output = path.join(root, 'test-output');
@@ -12,21 +13,32 @@ const mapSelection = process.argv.includes('--map-selection');
 const mapPan = process.argv.includes('--map-pan');
 const mapInput = process.argv.includes('--map-input');
 const mapWheel = process.argv.includes('--map-wheel');
+const mapBasemap = process.argv.includes('--map-basemap');
 let selectionPhase = 'overlap', selectionMarkers = [], partial = null;
 const original = path.join(root, 'saved-games-origin/ShowYourKungfu_131226-010429.sav');
+const basemapArchive = path.join(output, 'basemap-viewport.pmtiles');
+let basemapSiteOpened = 0, storedBasemap = '';
 const hash = buffer => crypto.createHash('sha256').update(buffer).digest('hex');
-const profileDirectory = path.join(output, mapSelection ? 'map-selection-profile' : mapPan ? 'map-pan-profile' : mapInput ? 'map-input-profile' : mapWheel ? 'map-wheel-profile' : mapFixture ? 'map-fixture-profile' : 'desktop-profile');
+const profileDirectory = path.join(output, mapBasemap ? 'map-basemap-profile' : mapSelection ? 'map-selection-profile' : mapPan ? 'map-pan-profile' : mapInput ? 'map-input-profile' : mapWheel ? 'map-wheel-profile' : mapFixture ? 'map-fixture-profile' : 'desktop-profile');
 await fs.mkdir(profileDirectory, { recursive: true });
 app.setPath('userData', profileDirectory);
 // Окно теста перекрывается другими, а скрытое окно Chromium перестаёт выдавать кадры — пиксельные проверки повисают на устаревшем рисунке.
 app.commandLine.appendSwitch('disable-backgrounding-occluded-windows');
 app.commandLine.appendSwitch('disable-renderer-backgrounding');
 const before = hash(await fs.readFile(original));
+if (mapBasemap) await writeFixturePmtiles(basemapArchive, { grid: viewport });
 await fs.writeFile(path.join(output, 'runtime-start.json'), JSON.stringify({ electron: process.versions.electron, argv: process.argv, resources: process.resourcesPath }));
 app.whenReady().then(async () => {
 await fs.writeFile(path.join(output, 'runtime-ready.json'), JSON.stringify({ ready: app.isReady() }));
 let window;
-const service = createService({ root, preview: true, outputDirectory: output, chooseOpen: async () => original, chooseExport: async name => path.join(output, name) });
+// Тайлы подложки идут бинарным ответом IPC, поэтому ветка поднимает сервис как десктоп: настройки и диалоги подставлены, SSH не вызывается.
+const service = createService({
+  root, preview: !mapBasemap, outputDirectory: output,
+  readSettings: async () => mapBasemap ? { host: 'basemap.test', readOnly: true } : null, storeSettings: async () => {},
+  chooseOpen: async () => original, chooseExport: async name => path.join(output, name),
+  chooseBasemap: async () => basemapArchive, readBasemap: async () => storedBasemap, storeBasemap: async file => { storedBasemap = file; },
+  openBasemapSite: () => { basemapSiteOpened += 1; },
+});
 ipcMain.handle('control:invoke', async (event, method, args) => {
   if (event.sender !== window.webContents || event.senderFrame !== window.webContents.mainFrame) throw new Error('Invalid IPC source');
   const result = await service.invoke(method, args);
@@ -43,6 +55,10 @@ ipcMain.handle('control:invoke', async (event, method, args) => {
       assert.ok(selectionMarkers[0]);
     }
     return { ...result, mapObjects: selectionMarkers, power: { ...result.power, edges: [] } };
+  }
+  if (mapBasemap && method === 'loadSample') {
+    // Пустой слой даёт детерминированный вид: границы карты становятся квадратом 100 000 см вокруг нуля.
+    return { ...result, mapObjects: [], power: { ...result.power, edges: [] } };
   }
   if (mapFixture && method === 'loadSample') {
     const markers = result.mapObjects.filter(item => /Build_ConstructorMk1/.test(item.typePath)).slice(0, 3);
@@ -349,6 +365,68 @@ try {
     report.performance = await evaluate(`(async()=>{const invoke=window.desktop.invoke,mark=async(label,action)=>{const t0=performance.now();await action();return [label,Math.round(performance.now()-t0)];};const out=[];await invoke('listObjects',{search:'Build',page:0});out.push(await mark('listObjects first',()=>invoke('listObjects',{search:'Build',page:0})));out.push(await mark('listObjects warm',async()=>{for(let i=0;i<5;i+=1)await invoke('listObjects',{search:'Build',page:0});}));out[1][1]=Math.round(out[1][1]/5);out.push(await mark('getObject',()=>invoke('getObject',{id:document.querySelector('.map-object-fallback .object-row')?.dataset.objectId})));const target=await invoke('getObject',{id:document.querySelector('.map-object-fallback .object-row')?.dataset.objectId});const redraw=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>setTimeout(resolve,30))));let editReplyMs=null,editFrameMs=null;if(target?.position){const shift=async delta=>{const t=performance.now();const reply=await invoke('editObject',{id:target.id,position:{x:target.position.x+delta,y:target.position.y,z:target.position.z}});const kb=Math.round(JSON.stringify(reply).length/1024);return [Math.round(performance.now()-t),kb];};const applied=await shift(1000);out.push(['editObject ms/kb',applied[0]+' / '+applied[1]]);const t3=performance.now();await redraw();editFrameMs=Math.round(performance.now()-t3);await shift(-1000);const t4=performance.now();await redraw();out.push(['edit repaint ms',Math.round(performance.now()-t4)]);}const canvas=document.querySelector('.world-map.large canvas');const frames=[];document.querySelector('[aria-label="Увеличить карту"]').click();const t0=performance.now();await redraw();frames.push(Math.round(performance.now()-t0));document.querySelector('[aria-label="Уменьшить карту"]').click();const t1=performance.now();await redraw();frames.push(Math.round(performance.now()-t1));const direct=[];for(let round=0;round<3;round+=1){const t2=performance.now();document.querySelector('[aria-label=\"Перемещать карту мышью\"]').click();await redraw();direct.push(Math.round(performance.now()-t2));}return {calls:out,editFrameMs,mapFrameMs:frames,paintFrameMs:direct};})()`);
     console.log(JSON.stringify(report));
     await screenshot('map-input.png');
+    window.destroy(); app.exit(0); return;
+  }
+  if (mapBasemap) {
+    const report = {}; partial = report;
+    const across = 2 ** viewport.zoom;
+    // Отступ 0.3 тайла нужен, чтобы точка замера не попала на линию сетки: она кратна view/16, а центр тайла — нет.
+    const probes = [];
+    for (let x = 0; x < across; x += 1) for (let y = 0; y < across; y += 1) probes.push({ x, y, color: fixtureColor(x, y), hole: x === across - 1 && y === across - 1, world: [viewport.origin.x + (x + .3) * viewport.span, viewport.origin.y + (y + .3) * viewport.span] });
+    const readPixels = () => evaluate(`(()=>{const canvas=document.querySelector('.world-map.large canvas'),rect=canvas.getBoundingClientRect(),view=canvas.dataset.view.split(' ').map(Number),scale=Math.min(rect.width/view[2],rect.height/view[3]),ox=(rect.width-view[2]*scale)/2,oy=(rect.height-view[3]*scale)/2,ratio=canvas.width/rect.width,data=canvas.getContext('2d').getImageData(0,0,canvas.width,canvas.height).data;return ${JSON.stringify(probes)}.map(probe=>{const px=Math.round(((probe.world[0]-view[0])*scale+ox)*ratio),py=Math.round(((probe.world[1]-view[1])*scale+oy)*ratio),i=(py*canvas.width+px)*4;return {x:probe.x,y:probe.y,hole:probe.hole,color:probe.color,px,py,pixel:[data[i],data[i+1],data[i+2],data[i+3]]};});})()`);
+    // Канвас хранит цвет в premultiplied виде: при альфе 0.85 обратное деление даёт погрешность в единицу на канал.
+    const matches = cell => cell.pixel.slice(0, 3).every((value, i) => Math.abs(value - cell.color[i]) <= 1);
+    await click('nav [aria-label="Редактор карты"]');
+    await wait("()=>!!document.querySelector('.world-map.large canvas')?.dataset.view", 'map editor opened');
+    report.beforeAttach = await evaluate(`(()=>({attach:document.querySelector('.map-status button')?.textContent??null,toggle:document.querySelector('[aria-label="Подложка FICSIT Atlas"]')?.getAttribute('aria-pressed'),disabled:document.querySelector('[aria-label="Подложка FICSIT Atlas"]')?.disabled}))()`);
+    assert.equal(report.beforeAttach.attach, 'Подложить рельеф FICSIT Atlas');
+    assert.equal(report.beforeAttach.disabled, true, 'the basemap layer must stay disabled until an archive is chosen');
+    const empty = await readPixels();
+    assert.equal(empty.every(cell => cell.pixel[3] === 0), true, 'tiles were painted before an archive was attached');
+    await click('.map-status button');
+    await wait("()=>document.querySelector('.toast')?.textContent.includes('Подложка ')", 'the basemap was attached');
+    report.afterAttach = await evaluate(`(()=>({disabled:document.querySelector('[aria-label="Подложка FICSIT Atlas"]').disabled,attribution:document.querySelector('.basemap-site')?.textContent??null}))()`);
+    assert.equal(report.afterAttach.disabled, false);
+    assert.match(report.afterAttach.attribution, /FICSIT Atlas/);
+    assert.match(report.afterAttach.attribution, /ficsit-atlas\.com/);
+    let cells = empty;
+    for (let attempt = 0; attempt < 40; attempt += 1) {
+      cells = await readPixels();
+      report.paintedTiles = cells.filter(cell => !cell.hole && matches(cell)).length;
+      if (report.paintedTiles === cells.length - 1) break;
+      await new Promise(resolve => setTimeout(resolve, 250));
+    }
+    report.pixels = cells.map(cell => `${cell.x}/${cell.y}:${cell.pixel.join(',')}`);
+    for (const cell of cells) {
+      if (cell.hole) { assert.equal(cell.pixel[3], 0, `Tile ${cell.x}/${cell.y} is missing from the archive but still painted: ${JSON.stringify(cell)}`); continue; }
+      assert.ok(matches(cell), `Tile ${cell.x}/${cell.y} at ${cell.px},${cell.py} shows ${cell.pixel}, expected ${cell.color} ±1`);
+      assert.ok(cell.pixel[3] >= 210 && cell.pixel[3] <= 225, `Tile ${cell.x}/${cell.y} is not dimmed to background alpha: ${JSON.stringify(cell.pixel)}`);
+    }
+    report.state = await service.invoke('basemapState');
+    assert.equal(report.state.file, basemapArchive);
+    assert.equal(report.state.grid.levels.length, 1);
+    const openedSite = basemapSiteOpened;
+    await click('.basemap-site');
+    await new Promise(resolve => setTimeout(resolve, 250));
+    assert.equal(basemapSiteOpened, openedSite + 1, 'the attribution line must open the FICSIT Atlas site');
+    await click('[aria-label="Подложка FICSIT Atlas"]');
+    await wait("()=>document.querySelector('[aria-label=\"Подложка FICSIT Atlas\"]').getAttribute('aria-pressed')==='false'", 'the basemap layer turned off');
+    await new Promise(resolve => setTimeout(resolve, 250));
+    const off = await readPixels();
+    report.offPixels = off.filter(cell => cell.pixel[3] > 0).length;
+    assert.equal(off.every(cell => cell.pixel[3] === 0), true, `${report.offPixels} probe points still show basemap pixels with the layer off`);
+    await new Promise(resolve => { window.webContents.once('did-finish-load', resolve); window.webContents.reload(); });
+    await wait("()=>document.querySelector('.save-caption strong')?.textContent==='ShowYourKungfu'", 'the app reloaded');
+    await click('nav [aria-label="Редактор карты"]');
+    await wait("()=>!!document.querySelector('.world-map.large canvas')?.dataset.view", 'map editor reopened');
+    report.restored = await evaluate(`(()=>({attach:!!document.querySelector('.map-status button:not(.basemap-site)'),disabled:document.querySelector('[aria-label="Подложка FICSIT Atlas"]').disabled,attribution:document.querySelector('.basemap-site')?.textContent??null}))()`);
+    assert.deepEqual({ attach: report.restored.attach, disabled: report.restored.disabled }, { attach: false, disabled: false }, 'the chosen archive must be reused after a reload without asking again');
+    await screenshot('map-basemap.png');
+    assert.equal(hash(await fs.readFile(original)), before, 'the original save must stay untouched');
+    assert.deepEqual(errors, []);
+    report.tiles = across * across - 1;
+    await fs.writeFile(path.join(output, 'basemap-result.json'), JSON.stringify(report, null, 2));
+    console.log(JSON.stringify(report));
     window.destroy(); app.exit(0); return;
   }
   if (mapFixture) {

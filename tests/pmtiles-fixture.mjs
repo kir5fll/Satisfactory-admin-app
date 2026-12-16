@@ -115,19 +115,22 @@ export function buildPmtiles({ tiles, zoom, metadata, leafSize = 0 }) {
 
 // Сетка 4×4 тайла по 256 пикселей, шаг тайла — 65 536 см: уровень 2 даёт 256 см/пиксель при 1024 см/пиксель на нулевом.
 export const fixture = { zoom: 2, tilePx: 256, cmPerPxZ0: 1024, origin: { x: 0, y: 0 }, span: 65536 };
+// Вид редактора без построек — квадрат 100 000 см с центром в нуле: подложка с шагом 25 000 см вписывается в него целиком.
+export const viewport = { zoom: 2, tilePx: 250, cmPerPxZ0: 400, origin: { x: -50000, y: -50000 }, span: 25000 };
 export const fixtureColor = (x, y) => [x * 60 + 11, y * 60 + 17, 128];
 
-export function fixtureTiles() {
-  const tiles = [];
-  for (let x = 0; x < 4; x += 1) for (let y = 0; y < 4; y += 1) {
-    if (x === 3 && y === 3) continue;
-    tiles.push({ x, y, data: solidPng(fixture.tilePx, fixtureColor(x, y)) });
+export function fixtureTiles(grid = fixture) {
+  const tiles = [], across = 2 ** grid.zoom;
+  for (let x = 0; x < across; x += 1) for (let y = 0; y < across; y += 1) {
+    // Последний тайл остаётся пустым: по нему проверяется, что отсутствие тайла не притягивает соседний.
+    if (x === across - 1 && y === across - 1) continue;
+    tiles.push({ x, y, data: solidPng(grid.tilePx, fixtureColor(x, y)) });
   }
   return tiles;
 }
 
-export function fixtureMetadata() {
-  const { zoom, tilePx, cmPerPxZ0, origin } = fixture;
+export function fixtureMetadata(grid = fixture) {
+  const { zoom, tilePx, cmPerPxZ0, origin } = grid;
   const side = 2 ** zoom * tilePx * (cmPerPxZ0 / 2 ** zoom);
   return {
     name: 'Тестовая подложка',
@@ -145,8 +148,8 @@ export function fixtureMetadata() {
   };
 }
 
-export async function writeFixturePmtiles(target, { leafSize = 0 } = {}) {
-  const buffer = buildPmtiles({ tiles: fixtureTiles(), zoom: fixture.zoom, metadata: fixtureMetadata(), leafSize });
+export async function writeFixturePmtiles(target, { grid = fixture, leafSize = 0 } = {}) {
+  const buffer = buildPmtiles({ tiles: fixtureTiles(grid), zoom: grid.zoom, metadata: fixtureMetadata(grid), leafSize });
   await fs.mkdir(path.dirname(target), { recursive: true });
   await fs.writeFile(target, buffer);
   return { path: target, buffer, bytes: buffer.length };
