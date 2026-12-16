@@ -11,10 +11,11 @@ const mapFixture = process.argv.includes('--map-fixture');
 const mapSelection = process.argv.includes('--map-selection');
 const mapPan = process.argv.includes('--map-pan');
 const mapInput = process.argv.includes('--map-input');
+const mapWheel = process.argv.includes('--map-wheel');
 let selectionPhase = 'overlap', selectionMarkers = [], partial = null;
 const original = path.join(root, 'saved-games-origin/ShowYourKungfu_131226-010429.sav');
 const hash = buffer => crypto.createHash('sha256').update(buffer).digest('hex');
-const profileDirectory = path.join(output, mapSelection ? 'map-selection-profile' : mapPan ? 'map-pan-profile' : mapInput ? 'map-input-profile' : mapFixture ? 'map-fixture-profile' : 'desktop-profile');
+const profileDirectory = path.join(output, mapSelection ? 'map-selection-profile' : mapPan ? 'map-pan-profile' : mapInput ? 'map-input-profile' : mapWheel ? 'map-wheel-profile' : mapFixture ? 'map-fixture-profile' : 'desktop-profile');
 await fs.mkdir(profileDirectory, { recursive: true });
 app.setPath('userData', profileDirectory);
 const before = hash(await fs.readFile(original));
@@ -187,6 +188,97 @@ try {
     assert.equal(hash(await fs.readFile(original)), before);
     assert.deepEqual(errors, []);
     console.log(JSON.stringify({ electron: process.versions.electron, mapTools: tools.labels, anchorObject: anchor, offListObject: away, clickSuppressedWhilePanning: clickSuppressed, dragPixels: '120x-80', pixelsChangedWithoutDragging: idle.changed, pixelsChangedByDrag: moved.changed, pixelsDifferentAfterReverseDrag: residual.changed, canvasPixels: residual.total }));
+    window.destroy(); app.exit(0); return;
+  }
+  if (mapWheel) {
+    const report = {};
+    partial = report;
+    await click('nav [aria-label="Редактор карты"]');
+    await wait("()=>!!document.querySelector('.world-map.large canvas')?.dataset.view", 'map editor opened');
+    if (!window.webContents.debugger.isAttached()) window.webContents.debugger.attach('1.3');
+    const cdp = (method, params) => window.webContents.debugger.sendCommand(method, params);
+    const settled = () => evaluate('new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>setTimeout(resolve,20))))');
+    // dataset.view хранит мировые сантиметры: x, y, ширина, высота видимого прямоугольника.
+    const readView = async () => ({
+      view: (await evaluate(`document.querySelector('.world-map.large canvas').dataset.view`)).split(' ').map(Number),
+      innerWidth: await evaluate('innerWidth'),
+      box: await evaluate(`(()=>{const rect=document.querySelector('.world-map.large canvas').getBoundingClientRect();return [rect.left,rect.top,rect.width,rect.height];})()`),
+    });
+    const toWorld = ([vx, vy, vw, vh], [left, top, width, height], x, y) => { const scale = Math.min(width / vw, height / vh); return [vx + (x - left - (width - vw * scale) / 2) / scale, vy + (y - top - (height - vh * scale) / 2) / scale]; };
+    const toScreen = ([vx, vy, vw, vh], [left, top, width, height], wx, wy) => { const scale = Math.min(width / vw, height / vh); return [left + (wx - vx) * scale + (width - vw * scale) / 2, top + (wy - vy) * scale + (height - vh * scale) / 2]; };
+    const anchor = await evaluate(`(()=>{const canvas=document.querySelector('.world-map.large canvas'),rect=canvas.getBoundingClientRect();for(const spot of [[.5,.5],[.5,.35],[.35,.5],[.65,.5],[.5,.65],[.3,.3]]){const x=Math.round(rect.left+rect.width*spot[0]),y=Math.round(rect.top+rect.height*spot[1]);if(document.elementFromPoint(x,y)===canvas)return {x,y};}return {};})()`);
+    assert.ok(anchor.x, 'No part of the canvas is free for wheel events: ' + JSON.stringify(anchor));
+    report.wheelTarget = anchor;
+    await evaluate(`(()=>{window.__wheel=[];window.addEventListener('wheel',event=>window.__wheel.push([event.target.tagName.toLowerCase(),event.ctrlKey,event.shiftKey,event.cancelable,event.defaultPrevented]),false);return true;})()`);
+    const wheel = async (deltaY, modifiers) => { await cdp('Input.dispatchMouseEvent', { type: 'mouseWheel', x: anchor.x, y: anchor.y, deltaX: 0, deltaY, modifiers, clickCount: 0 }); await settled(); };
+    const start = await readView();
+    const world = toWorld(start.view, start.box, anchor.x, anchor.y);
+    await wheel(-120, 0);
+    const zoomedIn = await readView();
+    report.zoomIn = { before: start.view, after: zoomedIn.view };
+    assert.ok(zoomedIn.view[2] < start.view[2], 'plain wheel scroll down did not narrow the map extent');
+    assert.ok(Math.abs(zoomedIn.view[2] * Math.exp(120 * .002) / start.view[2] - 1) < .01, `wheel step does not match the zoom curve: ${zoomedIn.view[2] / start.view[2]}`);
+    const drift = toScreen(zoomedIn.view, zoomedIn.box, world[0], world[1]).map((value, index) => Math.abs(value - [anchor.x, anchor.y][index]));
+    report.anchorDriftPx = drift.map(value => Math.round(value * 100) / 100);
+    assert.ok(Math.max(...drift) <= 1.5, `the point under the cursor moved while zooming: ${JSON.stringify(report.anchorDriftPx)} px`);
+    await wheel(120, 0);
+    const roundTrip = await readView();
+    report.roundTripRatio = Math.abs(roundTrip.view[2] / start.view[2] - 1);
+    assert.ok(report.roundTripRatio < .01, `zoom out did not undo zoom in: ${report.roundTripRatio}`);
+    // Якорь проверяется и вдали от центра: там ошибка пересчёта pan видна сильнее всего.
+    const corner = await evaluate(`(()=>{const canvas=document.querySelector('.world-map.large canvas'),rect=canvas.getBoundingClientRect();for(const spot of [[.28,.3],[.72,.3],[.28,.7],[.72,.7]]){const x=Math.round(rect.left+rect.width*spot[0]),y=Math.round(rect.top+rect.height*spot[1]);if(document.elementFromPoint(x,y)===canvas)return {x,y};}return {};})()`);
+    assert.ok(corner.x, 'No off-centre canvas area for the anchor check');
+    const base = await readView();
+    const cornerWorld = toWorld(base.view, base.box, corner.x, corner.y);
+    await cdp('Input.dispatchMouseEvent', { type: 'mouseWheel', x: corner.x, y: corner.y, deltaX: 0, deltaY: -200, modifiers: 0, clickCount: 0 });
+    await settled();
+    const cornerNow = await readView();
+    const cornerDrift = toScreen(cornerNow.view, cornerNow.box, cornerWorld[0], cornerWorld[1]).map((value, index) => Math.abs(value - [corner.x, corner.y][index]));
+    report.offCentreAnchor = { point: [corner.x, corner.y], driftPx: cornerDrift.map(value => Math.round(value * 100) / 100) };
+    assert.ok(Math.max(...cornerDrift) <= 1.5, `the point under the cursor moved while zooming off-centre: ${JSON.stringify(report.offCentreAnchor.driftPx)} px`);
+    await wheel(200, 0);
+    const beforeCtrl = await readView();
+    await wheel(240, 2);
+    const ctrl = await readView();
+    const screenScale = ([, , vw, vh], [, , width, height]) => Math.min(width / vw, height / vh);
+    report.ctrlWheel = { before: beforeCtrl.view, after: ctrl.view, shiftPx: Math.round((ctrl.view[1] - beforeCtrl.view[1]) * screenScale(beforeCtrl.view, beforeCtrl.box)) };
+    assert.equal(ctrl.view[0], beforeCtrl.view[0], 'Ctrl+wheel must not move the map horizontally');
+    assert.equal(ctrl.view[2], beforeCtrl.view[2], 'Ctrl+wheel must not change the map scale');
+    assert.equal(ctrl.view[3], beforeCtrl.view[3], 'Ctrl+wheel must not change the map scale');
+    assert.ok(ctrl.view[1] > beforeCtrl.view[1], 'Ctrl+wheel scroll down must move the view downwards');
+    assert.ok(Math.abs(report.ctrlWheel.shiftPx - 240) <= 2, `Ctrl+wheel moved the view by ${report.ctrlWheel.shiftPx} screen px instead of the wheel delta`);
+    assert.equal(ctrl.innerWidth, beforeCtrl.innerWidth, 'Ctrl+wheel zoomed the whole Electron page');
+    await wheel(-240, 2);
+    const back = await readView();
+    report.ctrlReturnDrift = Math.abs(back.view[1] - beforeCtrl.view[1]);
+    assert.ok(report.ctrlReturnDrift < 1, `Ctrl+wheel did not return to the original vertical position: ${report.ctrlReturnDrift} cm`);
+    await wheel(300, 8);
+    const shifted = await readView();
+    report.shiftWheel = { before: back.view, after: shifted.view, shiftPx: Math.round((shifted.view[0] - back.view[0]) * screenScale(back.view, back.box)) };
+    assert.equal(shifted.view[1], back.view[1], 'Shift+wheel must not move the map vertically');
+    assert.equal(shifted.view[2], back.view[2], 'Shift+wheel must not change the map scale');
+    assert.ok(shifted.view[0] > back.view[0], 'Shift+wheel must move the view to the right');
+    assert.ok(Math.abs(report.shiftWheel.shiftPx - 300) <= 2, `Shift+wheel moved the view by ${report.shiftWheel.shiftPx} screen px instead of the wheel delta`);
+    await wheel(-300, 8);
+    await wheel(-100, 0);
+    report.wheelEvents = await evaluate('window.__wheel');
+    report.pageZoomAfterCtrlWheel = window.webContents.getZoomFactor();
+    assert.ok(report.wheelEvents.length >= 6, `only ${report.wheelEvents.length} wheel events reached the canvas`);
+    // Синтетическое колесо CDP бывает не cancelable, тогда preventDefault не оставляет следа — поэтому сверяемся ещё и с масштабом страницы.
+    assert.equal(report.wheelEvents.every(event => event[0] === 'canvas' && (event[4] || !event[3])), true, 'a wheel event skipped the canvas handler: ' + JSON.stringify(report.wheelEvents));
+    assert.equal(report.pageZoomAfterCtrlWheel, 1, 'Ctrl+wheel changed the Electron page zoom factor');
+    const timings = [];
+    for (let step = 0; step < 10; step += 1) { const started = Date.now(); await wheel(-60, 0); timings.push(Date.now() - started); }
+    report.wheelStepMs = timings;
+    report.viewAfterWheel = await evaluate(`document.querySelector('.world-map.large canvas').dataset.view`);
+    const header = await evaluate(`(()=>{const rect=document.querySelector('.map-caption').getBoundingClientRect();return [Math.round(rect.left+rect.width/2),Math.round(rect.top+rect.height/2)];})()`);
+    await cdp('Input.dispatchMouseEvent', { type: 'mouseWheel', x: header[0], y: header[1], deltaX: 0, deltaY: 240, modifiers: 2, clickCount: 0 });
+    await new Promise(resolve => setTimeout(resolve, 300));
+    report.controlZoomFactorOutsideCanvas = window.webContents.getZoomFactor();
+    window.webContents.setZoomFactor(1);
+    console.log(JSON.stringify(report));
+    await screenshot('map-wheel.png');
+    assert.deepEqual(errors, []);
     window.destroy(); app.exit(0); return;
   }
   if (mapInput) {
