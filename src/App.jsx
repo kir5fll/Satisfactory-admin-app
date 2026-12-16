@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Activity, ArrowDownToLine, ArrowUpRight, Box, Check, ChevronRight, CircuitBoard, Cpu, Crosshair, FileArchive, FolderOpen, Gauge, HardDrive, Layers, LockKeyhole, Map as MapIcon, Minus, Move, Network, Plus, RefreshCw, Search, Server, Settings, ShieldCheck, Terminal, Users, X, Zap } from 'lucide-react';
 import { invoke } from './bridge.js';
+import { createAtlasLayer } from './atlas-layer.js';
 
 const tabs = [{ id: 'overview', label: 'Пульт сервера', icon: Gauge }, { id: 'saves', label: 'Сохранения', icon: FileArchive }, { id: 'map', label: 'Редактор карты', icon: MapIcon }, { id: 'power', label: 'Энергосеть', icon: Zap }, { id: 'settings', label: 'Подключение', icon: Settings }];
 const fmt = n => Number.isFinite(n) ? new Intl.NumberFormat('ru-RU', { maximumFractionDigits: 1 }).format(n) : '—';
@@ -11,6 +12,8 @@ const isMapStructure = point => /Foundation|Ramp|Wall|Pillar|Beam|Fence|Roof|Con
 const THIN_STRUCTURES = /Wall|Beam|Fence|Conveyor|Pipeline|RailroadTrack/;
 const GENERATORS = /Generator/;
 const EMPTY_EDGES = [];
+// Сорок тайлов на кадр — предел плавной прокрутки; широкий вид берётся с шагом, поэтому покрытие остаётся полным.
+const BASEMAP_BUDGET = 40;
 
 // Символ считается один раз при загрузке сохранения: в кадре остаются только арифметика и пути.
 // kind: 0 — узел электрооборудования (круг), 1 — генератор (квадрат оранжевый), 2 — прочее (квадрат бирюзовый).
@@ -36,10 +39,20 @@ function Metric({ icon: Icon, title, value, detail, percent, accent }) {
   return <section className={`metric ${accent ? 'accent' : ''}`}><div className="metric-label"><Icon size={16} />{title}</div><div className="metric-value">{value}</div><div className="metric-detail">{detail}</div>{Number.isFinite(percent) && <div className="meter"><span style={{ width: `${Math.min(100, Math.max(0, percent))}%` }} /></div>}</section>;
 }
 
-function MapCanvas({ points, objects, edges, selected, onSelect, view, panning, onPan, bounds, zoom, setZoom, setPan, wheel }) {
+function MapCanvas({ points, objects, edges, selected, onSelect, view, panning, onPan, bounds, zoom, setZoom, setPan, wheel, basemap }) {
   const canvas = useRef(null);
   const projection = useRef(null);
   const drag = useRef(null);
+  const repaint = useRef(null);
+  // Слой подложки живёт ровно столько, сколько выбранный архив: смена файла обязана сбросить декодированные тайлы.
+  const layer = useMemo(() => (basemap ? createAtlasLayer({
+    grid: basemap.grid,
+    format: basemap.info?.format,
+    budget: BASEMAP_BUDGET,
+    fetchTile: (z, x, y) => invoke('basemapTile', { zoom: z, x, y }),
+    onRepaint: () => repaint.current?.(),
+  }) : null), [basemap]);
+  useEffect(() => () => layer?.dispose(), [layer]);
   function flushDrag(gesture) {
     if (gesture.frame !== null) cancelAnimationFrame(gesture.frame);
     gesture.frame = null;
@@ -78,6 +91,13 @@ function MapCanvas({ points, objects, edges, selected, onSelect, view, panning, 
     const scale = Math.min(rect.width / vw, rect.height / vh), ox = (rect.width - vw * scale) / 2, oy = (rect.height - vh * scale) / 2;
     const x = value => (value - vx) * scale + ox, y = value => (value - vy) * scale + oy;
     projection.current = { scale, ox, oy, vx, vy };
+    if (snapshot.layer) {
+      // Полосы по краям кадра тоже мир: прямоугольник берётся от границ холста, а не от объявленного вида.
+      const west = vx - ox / scale, north = vy - oy / scale;
+      const needed = snapshot.layer.update({ west, north, east: west + rect.width / scale, south: north + rect.height / scale });
+      // Рельеф остаётся фоном: полупрозрачный слой не спорит с символами построек поверх него.
+      context.save(); context.globalAlpha = .85; snapshot.layer.draw(context, needed, { x, y, scale }); context.restore();
+    }
     const step = vw / 16, grid = new Path2D();
     for (let gx = Math.floor(vx / step) * step; gx < vx + vw; gx += step) { grid.moveTo(x(gx), 0); grid.lineTo(x(gx), rect.height); }
     for (let gy = Math.floor(vy / step) * step; gy < vy + vh; gy += step) { grid.moveTo(0, y(gy)); grid.lineTo(rect.width, y(gy)); }
@@ -122,7 +142,8 @@ function MapCanvas({ points, objects, edges, selected, onSelect, view, panning, 
     queued.current = requestAnimationFrame(() => { queued.current = null; draw(); });
   }, [draw]);
   useEffect(() => {
-    state.current = { geometry, wires: scene.wires, index: scene.index, selected, view, bounds, zoom, setZoom, setPan, onPan };
+    state.current = { geometry, wires: scene.wires, index: scene.index, selected, view, bounds, zoom, setZoom, setPan, onPan, layer };
+    repaint.current = paint;
     paint();
   });
   useEffect(() => {
@@ -194,7 +215,7 @@ function MapCanvas({ points, objects, edges, selected, onSelect, view, panning, 
   }} />;
 }
 
-function WorldMap({ objects = [], edges = [], selected, onSelect, large = false }) {
+function WorldMap({ objects = [], edges = [], selected, onSelect, large = false, basemap, basemapOn, onToggleBasemap, onAttachBasemap, onBasemapSite }) {
   const [zoom, setZoom] = useState(1);
   const [pan, setPan] = useState([0, 0]);
   const [panning, setPanning] = useState(false);
@@ -208,12 +229,13 @@ function WorldMap({ objects = [], edges = [], selected, onSelect, large = false 
     return { x: low + w / 2 - size / 2, y: left + h / 2 - size / 2, w: size, h: size };
   }, [points]);
   const view = `${bounds.x + bounds.w * (1 - 1 / zoom) / 2 + pan[0]} ${bounds.y + bounds.h * (1 - 1 / zoom) / 2 + pan[1]} ${bounds.w / zoom} ${bounds.h / zoom}`;
+  const layer = large && basemapOn && basemap?.grid ? basemap : null;
   return <div className={`world-map ${large ? 'large' : ''} ${panning ? 'panning' : ''}`}>
     <div className="map-caption"><span><span className="live-dot orange" />КООРДИНАТЫ СОХРАНЕНИЯ</span><span>{fmt(points.length)} объектов</span></div>
-    <MapCanvas points={points} objects={objects} edges={filter === 'buildings' ? EMPTY_EDGES : edges} selected={selected} onSelect={onSelect} view={view} panning={panning} onPan={(dx, dy) => setPan(([x, y]) => [x + dx, y + dy])} bounds={bounds} zoom={zoom} setZoom={setZoom} setPan={setPan} wheel={large} />
+    <MapCanvas points={points} objects={objects} edges={filter === 'buildings' ? EMPTY_EDGES : edges} selected={selected} onSelect={onSelect} view={view} panning={panning} onPan={(dx, dy) => setPan(([x, y]) => [x + dx, y + dy])} bounds={bounds} zoom={zoom} setZoom={setZoom} setPan={setPan} wheel={large} basemap={layer} />
     {!points.length && <div className="map-empty">Откройте сохранение, чтобы увидеть постройки</div>}
     <div className="map-bottom"><div className="map-legend"><span><i />Постройки</span><span><i className="power" />Электрооборудование</span></div><span>{panning ? 'Перемещение · удерживайте левую кнопку мыши' : large ? 'Колесо — зум · Ctrl/Shift + колесо — сдвиг' : 'Условные обозначения · вид сверху'}</span></div>
-    <div className="map-tools"><button aria-label="Увеличить карту" onClick={() => setZoom(z => Math.min(30, z * 1.5))}><Plus size={17} /></button><button aria-label="Уменьшить карту" onClick={() => setZoom(z => Math.max(.5, z / 1.5))}><Minus size={17} /></button><button aria-label="Показать всю карту" onClick={() => { setZoom(1); setPan([0, 0]); }}><Move size={16} /></button><button aria-label="Перемещать карту мышью" title="Перемещать карту левой кнопкой мыши" aria-pressed={panning} onClick={() => setPanning(value => !value)}><Crosshair size={16} /></button></div>
+    <div className="map-tools"><button aria-label="Увеличить карту" onClick={() => setZoom(z => Math.min(30, z * 1.5))}><Plus size={17} /></button><button aria-label="Уменьшить карту" onClick={() => setZoom(z => Math.max(.5, z / 1.5))}><Minus size={17} /></button><button aria-label="Показать всю карту" onClick={() => { setZoom(1); setPan([0, 0]); }}><Move size={16} /></button><button aria-label="Перемещать карту мышью" title="Перемещать карту левой кнопкой мыши" aria-pressed={panning} onClick={() => setPanning(value => !value)}><Crosshair size={16} /></button>{large && basemap?.available && <button aria-label="Подложка FICSIT Atlas" title="Рельеф из архива PMTiles под схемой построек" aria-pressed={basemapOn} disabled={!basemap.grid} onClick={onToggleBasemap}><Layers size={16} /></button>}</div>
     {large && <label className="map-filter">Слой<select aria-label="Слой карты" value={filter} onChange={e => { setFilter(e.target.value); setPan([0, 0]); }}><option value="all">Все постройки</option><option value="power">Электрооборудование</option><option value="buildings">Остальные постройки</option></select></label>}
   </div>;
 }
@@ -239,6 +261,8 @@ export default function App() {
   const [editorMode, setEditorMode] = useState('objects');
   const [page, setPage] = useState(0);
   const [pageData, setPageData] = useState({ items: [], total: 0 });
+  const [basemap, setBasemap] = useState(null);
+  const [basemapOn, setBasemapOn] = useState(true);
   const log = (message, error = false) => setLogs(items => [{ message, error, at: new Date().toLocaleTimeString('ru-RU') }, ...items].slice(0, 50));
   async function run(label, action) {
     setBusy(label); setToast(null);
@@ -248,7 +272,7 @@ export default function App() {
   }
   function success(message) { setToast({ message }); log(message); }
   async function load(method, args) { const result = await invoke(method, args); if (result) { setSave(result); setSelected(null); setObject(null); setPage(0); success(`Открыто сохранение ${result.header.sessionName}. Оригинал не изменён.`); } return result; }
-  useEffect(() => { run('Открываю локальное сохранение', async () => { setProfile(await invoke('getSettings')); await load('loadSample'); }); return window.desktop?.onProgress(value => log(`${value.command || `Шаг ${value.step + 1}`}: ${value.status}${value.output ? ' · ' + value.output : ''}`, value.status === 'failed')); }, []);
+  useEffect(() => { run('Открываю локальное сохранение', async () => { setProfile(await invoke('getSettings')); setBasemap(await invoke('basemapState').catch(() => null)); await load('loadSample'); }); return window.desktop?.onProgress(value => log(`${value.command || `Шаг ${value.step + 1}`}: ${value.status}${value.output ? ' · ' + value.output : ''}`, value.status === 'failed')); }, []);
   useEffect(() => {
     if (!save) return;
     let active = true;
@@ -293,8 +317,14 @@ export default function App() {
   async function exportFile(kind) {
     await run('Экспортирую копию', async () => { const result = await invoke(kind); if (result) success(`Новый файл записан: ${result.name}`); });
   }
-  const state = status?.state;
-  const power = save?.power;
+  async function attachBasemap() {
+    await run('Открываю подложку', async () => {
+      const result = await invoke('basemapAttach');
+      if (result) { setBasemap(result); setBasemapOn(true); success(`Подложка ${result.info.name}: уровень ${result.grid.levels.at(-1).zoom}, ${result.info.format}.`); }
+    });
+  }
+  async function openBasemapSite() { await run('Открываю сайт FICSIT Atlas', () => invoke('basemapSite')); }
+  const state = status?.state;  const power = save?.power;
   const maxPages = Math.ceil(pageData.total / 60);
   const head = tabs.find(t => t.id === tab);
   const sampleLabel = save?.name || 'Сохранение не открыто';
@@ -311,7 +341,7 @@ export default function App() {
 
       {tab === 'saves' && <><div className="save-toolbar panel"><div><FileArchive size={28} /><span><strong>{sampleLabel}</strong><small>{save ? `Версия ${save.header.saveVersion} · ${fmt(save.objectCount)} объектов · ${fmt(save.size / 1024 ** 2)} МБ${save.dirty ? ' · есть изменения' : ''}` : 'Нет открытого файла'}</small></span></div><div><button disabled={!!busy} onClick={() => run('Открываю исходное сохранение', () => load('loadSample'))}>Исходный файл</button><button disabled={!save || !!busy} onClick={() => exportFile('exportJson')}>Экспорт JSON</button></div></div><div className="section-tabs"><button className={editorMode === 'objects' ? 'active' : ''} onClick={() => setEditorMode('objects')}>Редактор объектов</button><button className={editorMode === 'server' ? 'active' : ''} onClick={() => setEditorMode('server')}>Сохранения сервера</button></div>{editorMode === 'objects' ? <div className="editor-grid"><section className="panel objects-panel">{objectList}</section>{inspector}</div> : <section className="panel server-saves"><div className="panel-title"><Server size={18} /><h2>Сохранения на сервере</h2><button disabled={!!busy || !profile?.host} onClick={() => run('Получаю список сохранений', async () => { const result = await invoke('sessions'); setSessions(result.sessions); success('Список сохранений получен.'); })}><RefreshCw size={15} />Получить список</button></div><p className="hint">Скачивается уже существующий файл. Команда создания нового сохранения не вызывается.</p>{!sessions.length && <p className="empty">Нажмите «Получить список» после настройки подключения.</p>}{sessions.map((session, i) => <div key={i}><h3>{session.sessionName}</h3>{session.saveHeaders.map((header, j) => <div className="remote-save" key={j}><FileArchive size={18} /><span>{header.saveName}</span><button disabled={!!busy} onClick={() => run('Скачиваю сохранение', async () => { const result = await invoke('downloadSave', { name: header.saveName }); if (result) { setSave(result); setSelected(null); setEditorMode('objects'); success('Сохранение скачано в новый локальный файл и открыто.'); } })}><ArrowDownToLine size={15} />Скачать и открыть</button></div>)}</div>)}</section>}</>}
 
-      {tab === 'map' && <><div className="map-editor-grid"><section className="panel map-editor"><WorldMap objects={save?.mapObjects} edges={power?.edges} selected={selected} onSelect={setSelected} large /><div className="map-status"><span>{fmt(save?.mapObjects.length)} построек · X / Y в сантиметрах</span><span>{save?.dirty ? 'Изменения в локальной копии' : 'Оригинал не изменён'}</span></div></section>{inspector}</div><details className="panel map-object-fallback"><summary>Выбрать объект из списка</summary>{objectList}</details></>}
+      {tab === 'map' && <><div className="map-editor-grid"><section className="panel map-editor"><WorldMap objects={save?.mapObjects} edges={power?.edges} selected={selected} onSelect={setSelected} large basemap={basemap} basemapOn={basemapOn} onToggleBasemap={() => setBasemapOn(value => !value)} onAttachBasemap={attachBasemap} onBasemapSite={openBasemapSite} /><div className="map-status"><span>{fmt(save?.mapObjects.length)} построек · X / Y в сантиметрах</span><span>{save?.dirty ? 'Изменения в локальной копии' : 'Оригинал не изменён'}</span>{basemap?.available && (basemap.grid ? <button className="basemap-site" title={`Открыть https://ficsit-atlas.com — ${basemap.info.name}`} onClick={openBasemapSite}>{basemap.info.attribution}</button> : <button onClick={attachBasemap}><Layers size={14} />Подложить рельеф FICSIT Atlas</button>)}</div></section>{inspector}</div><details className="panel map-object-fallback"><summary>Выбрать объект из списка</summary>{objectList}</details></>}
 
       {tab === 'power' && <><div className="metrics"><Metric icon={Network} title="Цепи в сохранении" value={fmt(power?.circuits.length)} detail="Объекты FGPowerCircuit" /><Metric icon={Zap} title="Линии электропередачи" value={fmt(power?.wireCount)} detail={`${fmt(power?.edges.length)} связей с координатами`} /><Metric icon={CircuitBoard} title="Компоненты PowerInfo" value={fmt(power?.powerInfoCount)} detail="Сохранённые параметры оборудования" /><Metric icon={Activity} title="Фактические МВт" value="—" detail=".sav — снимок, а не поток МВт" /></div><div className="research-note"><ShieldCheck size={21} /><div><strong>Что удалось извлечь</strong><p>{power?.explanation || 'Откройте сохранение для анализа.'}</p></div><button disabled={!save || !!busy} onClick={() => exportFile('exportPower')}><ArrowDownToLine size={15} />Отчёт JSON</button></div><section className="panel"><div className="panel-title"><Network size={18} /><h2>Сохранённые цепи</h2><span className="subtle">Только фактически найденные поля</span></div><div className="table-wrap"><table><thead><tr><th>Цепь</th><th>Компоненты</th><th>Запрос · МВт</th><th>Мощности · МВт</th><th>Предохранитель</th><th>Сохранённые параметры</th></tr></thead><tbody>{power?.circuits.map(circuit => <tr key={circuit.id}><td><strong>{circuit.number ?? short(circuit.id)}</strong><small className="table-path">{circuit.id}</small></td><td>{circuit.components}</td><td>{fmt(circuit.savedTargetConsumption?.sum)}<small className="table-path">Записано: {circuit.savedTargetConsumption?.recordedComponents ?? 0} из {circuit.powerInfos} PowerInfo</small></td><td>Динамическая: {fmt(circuit.savedDynamicCapacity?.sum)}<br />Базовая: {fmt(circuit.savedBaseProduction?.sum)}</td><td><span className={`chip ${circuit.fuseTriggered === true ? 'danger' : ''}`}>{circuit.fuseTriggered === true ? 'Сработал' : circuit.fuseTriggered === false ? 'Не сработал' : 'Не записан'}</span></td><td>{circuit.fields.length ? circuit.fields.map(field => <div key={field.name}><span className="mono">{field.name}</span>: {field.display}</div>) : <span className="subtle">МВт не записаны в цепи</span>}</td></tr>)}</tbody></table>{!power?.circuits.length && <p className="empty">Объекты цепей не найдены в сохранении.</p>}</div></section><section className="panel power-components"><div className="panel-title"><Zap size={18} /><h2>Примеры сохранённых PowerInfo</h2></div><div className="table-wrap"><table><thead><tr><th>Компонент</th><th>Фактические поля .sav</th></tr></thead><tbody>{power?.samples.map(sample => <tr key={sample.id}><td className="mono table-path">{sample.id}</td><td>{sample.fields.map(field => <div key={field.name}><span className="mono">{field.name}</span>: {field.display}</div>)}</td></tr>)}</tbody></table></div></section></>}
 
