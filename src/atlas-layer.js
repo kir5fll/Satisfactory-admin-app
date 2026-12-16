@@ -4,10 +4,10 @@ const MAX_MISSING = 4000;
 
 // Слой рисует подложку FICSIT Atlas по привязке из самого архива: тайл (x, y) накрывает квадрат
 // span × span игровых сантиметров, ось Y смотрит на юг. Бюджет ограничивает число тайлов кадра —
-// wide view берётся с шагом, поэтому покрытие полное, а стоимость ограниченна.
-export function createAtlasLayer({ grid, format, fetchTile, budget = 48, onRepaint }) {
+// широкий вид берётся с шагом и растягивается на покрытую область, поэтому карта закрашена целиком.
+export function createAtlasLayer({ grid, format, fetchTile, budget = 40, onRepaint }) {
   const bitmaps = new Map(), pending = new Set(), missing = new Set();
-  let queue = [], running = 0, disposed = false;
+  let queue = [], running = 0, disposed = false, wanted = new Set();
   const level = grid.levels.at(-1);
 
   function plan(rect) {
@@ -35,6 +35,8 @@ export function createAtlasLayer({ grid, format, fetchTile, budget = 48, onRepai
   function pump() {
     while (running < IN_FLIGHT && queue.length) {
       const { zoom, tile, key } = queue.shift();
+      // Быстрая прокрутка оставляет в очереди тайлы уже ушедшего кадра — тащить их с диска смысла нет.
+      if (!wanted.has(key)) { pending.delete(key); continue; }
       running += 1;
       load(zoom, tile, key).catch(() => forget(key));
     }
@@ -65,8 +67,10 @@ export function createAtlasLayer({ grid, format, fetchTile, budget = 48, onRepai
 
   function update(rect) {
     const next = plan(rect);
+    wanted = new Set();
     for (const tile of next.tiles) {
       const key = `${next.zoom}/${tile.x}/${tile.y}`;
+      wanted.add(key);
       if (bitmaps.has(key)) { const bitmap = bitmaps.get(key); bitmaps.delete(key); bitmaps.set(key, bitmap); }
       else if (!pending.has(key) && !missing.has(key)) { pending.add(key); queue.push({ zoom: next.zoom, tile, key }); }
     }
@@ -87,11 +91,6 @@ export function createAtlasLayer({ grid, format, fetchTile, budget = 48, onRepai
     return painted;
   }
 
-  function stats() {
-    if (missing.size > MAX_MISSING) missing.clear();
-    return { zoom: level.zoom, loaded: bitmaps.size, decoding: pending.size };
-  }
-
   function dispose() {
     disposed = true;
     queue = [];
@@ -100,5 +99,5 @@ export function createAtlasLayer({ grid, format, fetchTile, budget = 48, onRepai
     pending.clear();
   }
 
-  return { plan, update, draw, stats, dispose };
+  return { plan, update, draw, dispose };
 }
