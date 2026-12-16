@@ -405,6 +405,12 @@ try {
     report.state = await service.invoke('basemapState');
     assert.equal(report.state.file, basemapArchive);
     assert.equal(report.state.grid.levels.length, 1);
+    // Слой существует ради плавности: кадр с подложкой не должен превращаться в перекачку архива.
+    report.basemapZoomFrameMs = [];
+    for (let step = 0; step < 6; step += 1) report.basemapZoomFrameMs.push(await evaluate('new Promise(resolve=>{const t=performance.now();document.querySelector(\'[aria-label="Увеличить карту"]\').click();requestAnimationFrame(()=>requestAnimationFrame(()=>resolve(Math.round(performance.now()-t))));})'));
+    assert.ok(Math.max(...report.basemapZoomFrameMs) < 400, `a zoom step with the basemap attached took ${JSON.stringify(report.basemapZoomFrameMs)} ms`);
+    await click('[aria-label="Показать всю карту"]');
+    await wait("()=>document.querySelector('.world-map.large canvas').dataset.view.startsWith('-50000 -50000 100000 100000')", 'the view returned to the whole map');
     const openedSite = basemapSiteOpened;
     await click('.basemap-site');
     await new Promise(resolve => setTimeout(resolve, 250));
