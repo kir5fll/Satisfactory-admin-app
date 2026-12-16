@@ -36,7 +36,7 @@ function Metric({ icon: Icon, title, value, detail, percent, accent }) {
   return <section className={`metric ${accent ? 'accent' : ''}`}><div className="metric-label"><Icon size={16} />{title}</div><div className="metric-value">{value}</div><div className="metric-detail">{detail}</div>{Number.isFinite(percent) && <div className="meter"><span style={{ width: `${Math.min(100, Math.max(0, percent))}%` }} /></div>}</section>;
 }
 
-function MapCanvas({ points, objects, edges, selected, onSelect, view, panning, onPan }) {
+function MapCanvas({ points, objects, edges, selected, onSelect, view, panning, onPan, bounds, zoom, setZoom, setPan, wheel }) {
   const canvas = useRef(null);
   const projection = useRef(null);
   const drag = useRef(null);
@@ -122,7 +122,7 @@ function MapCanvas({ points, objects, edges, selected, onSelect, view, panning, 
     queued.current = requestAnimationFrame(() => { queued.current = null; draw(); });
   }, [draw]);
   useEffect(() => {
-    state.current = { geometry, wires: scene.wires, index: scene.index, selected, view };
+    state.current = { geometry, wires: scene.wires, index: scene.index, selected, view, bounds, zoom, setZoom, setPan, onPan };
     paint();
   });
   useEffect(() => {
@@ -130,6 +130,32 @@ function MapCanvas({ points, objects, edges, selected, onSelect, view, panning, 
     observer.observe(element);
     return () => { observer.disconnect(); if (queued.current !== null) cancelAnimationFrame(queued.current); queued.current = null; };
   }, [paint]);
+  useEffect(() => {
+    const element = canvas.current;
+    if (!wheel) return;
+    // Слушатель обязан быть не пассивным: в пассивном браузер игнорирует preventDefault, и колесо уехало бы прокручивать страницу.
+    function onWheel(event) {
+      const snapshot = state.current, p = projection.current;
+      if (!snapshot || !p) return;
+      event.preventDefault();
+      const rect = element.getBoundingClientRect();
+      const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? rect.height : 1;
+      const amount = (event.deltaY || event.deltaX) * unit;
+      if (event.ctrlKey) return snapshot.onPan(0, amount / p.scale);
+      if (event.shiftKey) return snapshot.onPan(amount / p.scale, 0);
+      const next = Math.max(.5, Math.min(30, snapshot.zoom * Math.exp(-amount * .002)));
+      const px = event.clientX - rect.left, py = event.clientY - rect.top;
+      const wx = p.vx + (px - p.ox) / p.scale, wy = p.vy + (py - p.oy) / p.scale;
+      const vw = snapshot.bounds.w / next, vh = snapshot.bounds.h / next;
+      const scale = Math.min(rect.width / vw, rect.height / vh);
+      // Мировая точка под курсором остаётся под курсором: сначала нужный начало вида, потом обратно pan той же формулой, что и view.
+      const vx = wx - (px - (rect.width - vw * scale) / 2) / scale, vy = wy - (py - (rect.height - vh * scale) / 2) / scale;
+      snapshot.setZoom(next);
+      snapshot.setPan([vx - snapshot.bounds.x - snapshot.bounds.w * (1 - 1 / next) / 2, vy - snapshot.bounds.y - snapshot.bounds.h * (1 - 1 / next) / 2]);
+    }
+    element.addEventListener('wheel', onWheel, { passive: false });
+    return () => element.removeEventListener('wheel', onWheel);
+  }, [wheel]);
   useEffect(() => () => {
     if (drag.current?.frame !== null && drag.current?.frame !== undefined) cancelAnimationFrame(drag.current.frame);
     drag.current = null;
@@ -182,9 +208,9 @@ function WorldMap({ objects = [], edges = [], selected, onSelect, large = false 
   const view = `${bounds.x + bounds.w * (1 - 1 / zoom) / 2 + pan[0]} ${bounds.y + bounds.h * (1 - 1 / zoom) / 2 + pan[1]} ${bounds.w / zoom} ${bounds.h / zoom}`;
   return <div className={`world-map ${large ? 'large' : ''} ${panning ? 'panning' : ''}`}>
     <div className="map-caption"><span><span className="live-dot orange" />КООРДИНАТЫ СОХРАНЕНИЯ</span><span>{fmt(points.length)} объектов</span></div>
-    <MapCanvas points={points} objects={objects} edges={filter === 'buildings' ? EMPTY_EDGES : edges} selected={selected} onSelect={onSelect} view={view} panning={panning} onPan={(dx, dy) => setPan(([x, y]) => [x + dx, y + dy])} />
+    <MapCanvas points={points} objects={objects} edges={filter === 'buildings' ? EMPTY_EDGES : edges} selected={selected} onSelect={onSelect} view={view} panning={panning} onPan={(dx, dy) => setPan(([x, y]) => [x + dx, y + dy])} bounds={bounds} zoom={zoom} setZoom={setZoom} setPan={setPan} wheel={large} />
     {!points.length && <div className="map-empty">Откройте сохранение, чтобы увидеть постройки</div>}
-    <div className="map-bottom"><div className="map-legend"><span><i />Постройки</span><span><i className="power" />Электрооборудование</span></div><span>{panning ? 'Перемещение · удерживайте левую кнопку мыши' : 'Условные обозначения · вид сверху'}</span></div>
+    <div className="map-bottom"><div className="map-legend"><span><i />Постройки</span><span><i className="power" />Электрооборудование</span></div><span>{panning ? 'Перемещение · удерживайте левую кнопку мыши' : large ? 'Колесо — зум · Ctrl/Shift + колесо — сдвиг' : 'Условные обозначения · вид сверху'}</span></div>
     <div className="map-tools"><button aria-label="Увеличить карту" onClick={() => setZoom(z => Math.min(30, z * 1.5))}><Plus size={17} /></button><button aria-label="Уменьшить карту" onClick={() => setZoom(z => Math.max(.5, z / 1.5))}><Minus size={17} /></button><button aria-label="Показать всю карту" onClick={() => { setZoom(1); setPan([0, 0]); }}><Move size={16} /></button><button aria-label="Перемещать карту мышью" title="Перемещать карту левой кнопкой мыши" aria-pressed={panning} onClick={() => setPanning(value => !value)}><Crosshair size={16} /></button></div>
     {large && <label className="map-filter">Слой<select aria-label="Слой карты" value={filter} onChange={e => { setFilter(e.target.value); setPan([0, 0]); }}><option value="all">Все постройки</option><option value="power">Электрооборудование</option><option value="buildings">Остальные постройки</option></select></label>}
   </div>;
