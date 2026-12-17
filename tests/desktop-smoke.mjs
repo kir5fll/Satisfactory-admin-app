@@ -801,7 +801,8 @@ try {
     };
     await click('nav [aria-label="Редактор карты"]');
     await wait("()=>!!document.querySelector('.world-map.large canvas')?.dataset.view", 'map editor opened');
-    await click('.map-status button');
+    // Именно «Указать файл…»: ветка работает с архивом, переданным аргументом, а поиск по типовым папкам его не знает.
+    await click('.map-status button.basemap-attach');
     await wait("()=>document.querySelector('.toast')?.textContent.includes('Подложка ')", 'the real archive was attached');
     report.state = await service.invoke('basemapState');
     assert.equal(report.state.file, atlasArchive);
@@ -919,6 +920,8 @@ try {
     await wait("()=>document.querySelector('.save-caption strong')?.textContent==='ShowYourKungfu'", 'the app reloaded');
     await click('nav [aria-label="Редактор карты"]');
     await wait("()=>!!document.querySelector('.world-map.large canvas')?.dataset.view", 'map editor reopened');
+    // Привязка поднимается в фоне стартового сеанса: без ожидания слой мог остаться выключенным на пару секунд.
+    await wait("()=>!document.querySelector('.map-status button:not(.basemap-site)')&&document.querySelector('[aria-label=\"Подложка FICSIT Atlas\"]')?.disabled===false", 'the remembered archive finished attaching');
     report.restored = await evaluate(`(()=>({attach:!!document.querySelector('.map-status button:not(.basemap-site)'),disabled:document.querySelector('[aria-label="Подложка FICSIT Atlas"]').disabled,attribution:document.querySelector('.basemap-site')?.textContent??null}))()`);
     assert.deepEqual({ attach: report.restored.attach, disabled: report.restored.disabled }, { attach: false, disabled: false }, 'the chosen archive must be reused after a reload without asking again');
     // Новый сеанс без сохранённой привязки: архив лежит в типовом каталоге — подложка находится сама, окно выбора не открывается.
@@ -927,6 +930,7 @@ try {
     await wait("()=>document.querySelector('.save-caption strong')?.textContent==='ShowYourKungfu'", 'the app reloaded for the discovery phase');
     await click('nav [aria-label="Редактор карты"]');
     await wait("()=>!!document.querySelector('.world-map.large canvas')?.dataset.view", 'map editor reopened after discovery');
+    await wait("()=>!document.querySelector('.map-status button:not(.basemap-site)')&&document.querySelector('[aria-label=\"Подложка FICSIT Atlas\"]')?.disabled===false", 'the discovered archive finished attaching');
     report.discovered = await evaluate(`(()=>({attach:!!document.querySelector('.map-status button:not(.basemap-site)'),disabled:document.querySelector('[aria-label="Подложка FICSIT Atlas"]').disabled,attribution:document.querySelector('.basemap-site')?.textContent??null}))()`);
     report.discovered.stored = storedBasemap;
     assert.deepEqual({ attach: report.discovered.attach, disabled: report.discovered.disabled, dialogs: basemapDialogs }, { attach: false, disabled: false, dialogs: 0 }, 'a fresh session must find the archive in the standard folders without a dialog');
