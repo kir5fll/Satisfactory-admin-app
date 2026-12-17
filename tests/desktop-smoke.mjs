@@ -396,6 +396,16 @@ try {
     assert.equal(report.state.info.format, 'avif', 'the real archive stores AVIF tiles');
     const level = report.state.grid.levels.at(-1), border = report.state.grid.border, span = level.span;
     report.grid = { zoom: level.zoom, span, across: level.across, origin: report.state.grid.origin, border };
+    // Обзорный холст собирается в фоне из всех тайлов архива: строка прогресса исчезает, когда мир собран целиком.
+    const overviewBuilt = async () => {
+      const started = Date.now();
+      while (await evaluate("!!document.querySelector('.basemap-progress')")) {
+        assert.ok(Date.now() - started < 180000, 'the overview canvas did not finish building in three minutes');
+        await new Promise(resolve => setTimeout(resolve, 500));
+      }
+      return Date.now() - started;
+    };
+    report.overviewBuildMs = await overviewBuilt();
     const cells = await settle(border);
     report.coverage = cells;
     assert.ok(cells.painted > cells.sampled * .2, `the relief covers too little of the frame: ${JSON.stringify(cells)}`);
@@ -406,7 +416,7 @@ try {
     const overlap = { west: Math.max(cells.view[0], border.west), north: Math.max(cells.view[1], border.north), east: Math.min(cells.view[0] + cells.view[2], border.east), south: Math.min(cells.view[1] + cells.view[3], border.south) };
     report.overlap = overlap;
     assert.ok((east - west) * (south - north) >= (overlap.east - overlap.west) * (overlap.south - overlap.north) * .9, `the relief does not span the visible part of the archive: ${JSON.stringify(cells.bbox)}`);
-    assert.ok(cells.overlapPainted > cells.overlapSampled * .5, `too few relief pixels inside the archive border: ${JSON.stringify(cells)}`);
+    assert.ok(cells.overlapPainted > cells.overlapSampled * .8, `too few relief pixels inside the archive border: ${JSON.stringify(cells)}`);
     report.atlasZoomFrameMs = [];
     for (let step = 0; step < 6; step += 1) report.atlasZoomFrameMs.push(await evaluate('new Promise(resolve=>{const t=performance.now();document.querySelector(\'[aria-label="Увеличить карту"]\').click();requestAnimationFrame(()=>requestAnimationFrame(()=>resolve(Math.round(performance.now()-t))));})'));
     assert.ok(Math.max(...report.atlasZoomFrameMs) < 400, `a zoom step over the real archive took ${JSON.stringify(report.atlasZoomFrameMs)} ms`);
@@ -423,6 +433,7 @@ try {
     await wait("()=>!!document.querySelector('.world-map.large canvas')?.dataset.view", 'map editor reopened');
     report.restored = await evaluate(`(()=>({attach:!!document.querySelector('.map-status button:not(.basemap-site)'),disabled:document.querySelector('[aria-label="Подложка FICSIT Atlas"]').disabled}))()`);
     assert.deepEqual(report.restored, { attach: false, disabled: false }, 'the real archive must be reused after a reload');
+    report.restoredOverviewMs = await overviewBuilt();
     report.restoredCoverage = await settle(border);
     assert.ok(report.restoredCoverage.painted > report.restoredCoverage.sampled * .2, 'the relief did not come back after a reload');
     await screenshot('map-atlas.png');

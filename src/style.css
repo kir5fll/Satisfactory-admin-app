@@ -2,3 +2,4 @@
 .basemap-site{border:none;background:none;padding:0;justify-content:flex-start;color:var(--teal);font-size:9px;letter-spacing:.3px;text-decoration:underline;text-underline-offset:2px}
 .basemap-site:hover{color:var(--orange)}
 .map-status>button:not(.basemap-site){font-size:9px;padding:6px 10px}
+.basemap-progress{color:var(--teal);font-size:9px;letter-spacing:.3px;white-space:nowrap}

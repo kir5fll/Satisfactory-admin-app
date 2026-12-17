@@ -39,11 +39,13 @@ function Metric({ icon: Icon, title, value, detail, percent, accent }) {
   return <section className={`metric ${accent ? 'accent' : ''}`}><div className="metric-label"><Icon size={16} />{title}</div><div className="metric-value">{value}</div><div className="metric-detail">{detail}</div>{Number.isFinite(percent) && <div className="meter"><span style={{ width: `${Math.min(100, Math.max(0, percent))}%` }} /></div>}</section>;
 }
 
-function MapCanvas({ points, objects, edges, selected, onSelect, view, panning, onPan, bounds, zoom, setZoom, setPan, wheel, basemap }) {
+function MapCanvas({ points, objects, edges, selected, onSelect, view, panning, onPan, bounds, zoom, setZoom, setPan, wheel, basemap, onBasemapProgress }) {
   const canvas = useRef(null);
   const projection = useRef(null);
   const drag = useRef(null);
   const repaint = useRef(null);
+  const progress = useRef(null);
+  progress.current = onBasemapProgress;
   // Слой подложки живёт ровно столько, сколько выбранный архив: смена файла обязана сбросить декодированные тайлы.
   const layer = useMemo(() => (basemap ? createAtlasLayer({
     grid: basemap.grid,
@@ -51,6 +53,7 @@ function MapCanvas({ points, objects, edges, selected, onSelect, view, panning, 
     budget: BASEMAP_BUDGET,
     fetchTile: (z, x, y) => invoke('basemapTile', { zoom: z, x, y }),
     onRepaint: () => repaint.current?.(),
+    onProgress: value => progress.current?.(value),
   }) : null), [basemap]);
   useEffect(() => () => layer?.dispose(), [layer]);
   function flushDrag(gesture) {
@@ -220,6 +223,7 @@ function WorldMap({ objects = [], edges = [], selected, onSelect, large = false,
   const [pan, setPan] = useState([0, 0]);
   const [panning, setPanning] = useState(false);
   const [filter, setFilter] = useState('all');
+  const [basemapProgress, setBasemapProgress] = useState(0);
   const points = useMemo(() => objects.filter(o => o.position && (filter === 'all' || (filter === 'power' ? o.category === 'power' : o.category !== 'power'))), [objects, filter]);
   const bounds = useMemo(() => {
     let low = Infinity, high = -Infinity, left = Infinity, right = -Infinity;
@@ -232,9 +236,9 @@ function WorldMap({ objects = [], edges = [], selected, onSelect, large = false,
   const layer = large && basemapOn && basemap?.grid ? basemap : null;
   return <div className={`world-map ${large ? 'large' : ''} ${panning ? 'panning' : ''}`}>
     <div className="map-caption"><span><span className="live-dot orange" />КООРДИНАТЫ СОХРАНЕНИЯ</span><span>{fmt(points.length)} объектов</span></div>
-    <MapCanvas points={points} objects={objects} edges={filter === 'buildings' ? EMPTY_EDGES : edges} selected={selected} onSelect={onSelect} view={view} panning={panning} onPan={(dx, dy) => setPan(([x, y]) => [x + dx, y + dy])} bounds={bounds} zoom={zoom} setZoom={setZoom} setPan={setPan} wheel={large} basemap={layer} />
+    <MapCanvas points={points} objects={objects} edges={filter === 'buildings' ? EMPTY_EDGES : edges} selected={selected} onSelect={onSelect} view={view} panning={panning} onPan={(dx, dy) => setPan(([x, y]) => [x + dx, y + dy])} bounds={bounds} zoom={zoom} setZoom={setZoom} setPan={setPan} wheel={large} basemap={layer} onBasemapProgress={setBasemapProgress} />
     {!points.length && <div className="map-empty">Откройте сохранение, чтобы увидеть постройки</div>}
-    <div className="map-bottom"><div className="map-legend"><span><i />Постройки</span><span><i className="power" />Электрооборудование</span></div><span>{panning ? 'Перемещение · удерживайте левую кнопку мыши' : large ? 'Колесо — зум · Ctrl/Shift + колесо — сдвиг' : 'Условные обозначения · вид сверху'}</span></div>
+    <div className="map-bottom"><div className="map-legend"><span><i />Постройки</span><span><i className="power" />Электрооборудование</span></div>{large && basemapOn && basemap?.grid && basemapProgress < 100 && <span className="basemap-progress">Рельеф {basemapProgress}%</span>}<span>{panning ? 'Перемещение · удерживайте левую кнопку мыши' : large ? 'Колесо — зум · Ctrl/Shift + колесо — сдвиг' : 'Условные обозначения · вид сверху'}</span></div>
     <div className="map-tools"><button aria-label="Увеличить карту" onClick={() => setZoom(z => Math.min(30, z * 1.5))}><Plus size={17} /></button><button aria-label="Уменьшить карту" onClick={() => setZoom(z => Math.max(.5, z / 1.5))}><Minus size={17} /></button><button aria-label="Показать всю карту" onClick={() => { setZoom(1); setPan([0, 0]); }}><Move size={16} /></button><button aria-label="Перемещать карту мышью" title="Перемещать карту левой кнопкой мыши" aria-pressed={panning} onClick={() => setPanning(value => !value)}><Crosshair size={16} /></button>{large && basemap?.available && <button aria-label="Подложка FICSIT Atlas" title="Рельеф из архива PMTiles под схемой построек" aria-pressed={basemapOn} disabled={!basemap.grid} onClick={onToggleBasemap}><Layers size={16} /></button>}</div>
     {large && <label className="map-filter">Слой<select aria-label="Слой карты" value={filter} onChange={e => { setFilter(e.target.value); setPan([0, 0]); }}><option value="all">Все постройки</option><option value="power">Электрооборудование</option><option value="buildings">Остальные постройки</option></select></label>}
   </div>;
