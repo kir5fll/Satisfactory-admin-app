@@ -4,12 +4,13 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { createService } from '../lib/service.mjs';
+import { writeFixturePmtiles } from './pmtiles-fixture.mjs';
 
 async function service(options = {}) {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'spb-poll-'));
   const stored = [];
   const instance = createService({ root, outputDirectory: root, storeSettings: async profile => stored.push(profile), ...options });
-  return { instance, stored, cleanup: () => fs.rm(root, { recursive: true, force: true }) };
+  return { instance, stored, root, cleanup: () => fs.rm(root, { recursive: true, force: true }) };
 }
 
 test('polling settings round-trip through getSettings and are stored', async () => {
@@ -51,3 +52,41 @@ test('browser preview keeps polling off because SSH is unavailable there', async
     assert.equal(stored.length, 0, 'the preview must not persist settings');
   } finally { await cleanup(); }
 });
+
+// Рельеф подкладывается без окна выбора: сервис сам ищет архив и запоминает найденный путь.
+test('basemap discovery attaches the archive without a file dialog', async () => {
+  const saved = [];
+  let archive = '', searches = 0;
+  const { instance, root, cleanup } = await service({ findBasemap: async () => { searches += 1; return archive; }, storeBasemap: async file => saved.push(file) });
+  try {
+    assert.deepEqual(await instance.invoke('basemapState'), { available: true }, 'an empty search must leave the map without an archive');
+    assert.deepEqual(await instance.invoke('basemapFind'), { available: true, found: false }, 'nothing found must be reported as such');
+    assert.equal(searches, 2, 'every search attempt must be counted');
+    archive = (await writeFixturePmtiles(path.join(root, 'map_16cm.pmtiles'))).path;
+    const found = await instance.invoke('basemapFind');
+    assert.equal(found.file, archive);
+    assert.equal(found.grid.levels.at(-1).zoom, 2);
+    assert.equal(saved.at(-1), archive, 'the discovered path must be remembered for the next session');
+    searches = 0;
+    assert.equal((await instance.invoke('basemapState')).file, archive);
+    assert.equal((await instance.invoke('basemapFind')).file, archive);
+    assert.equal(searches, 0, 'an attached archive must not be searched again');
+    // Срезанный архив не должен оставлять висящую привязку.
+    const broken = await service({ readBasemap: async () => path.join(root, 'missing.pmtiles'), findBasemap: async () => archive, storeBasemap: async file => saved.push(file) });
+    try {
+      const state = await broken.instance.invoke('basemapState');
+      assert.equal(state.file, archive, 'a stale path must fall back to the search');
+      assert.deepEqual(saved.slice(-2), ['', archive]);
+    } finally { await broken.cleanup(); }
+  } finally { await cleanup(); }
+});
+
+test('basemap discovery refuses an unreadable archive and keeps the map usable', async () => {
+  const { instance, root, cleanup } = await service({ findBasemap: async () => path.join(root, 'broken.pmtiles') });
+  try {
+    await fs.writeFile(path.join(root, 'broken.pmtiles'), 'this is not a PMTiles archive');
+    assert.deepEqual(await instance.invoke('basemapFind'), { available: true, found: false }, 'an unreadable archive must not be reported as attached');
+    assert.deepEqual(await instance.invoke('basemapState'), { available: true }, 'the map must stay usable without an archive');
+  } finally { await cleanup(); }
+});
+

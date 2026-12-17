@@ -26,7 +26,7 @@ const atlasArchive = mapAtlas ? path.resolve(process.argv[atlasArgument + 1] || 
 let selectionPhase = 'overlap', selectionMarkers = [], partial = null;
 const original = path.join(root, 'saved-games-origin/ShowYourKungfu_131226-010429.sav');
 const basemapArchive = path.join(output, 'basemap-viewport.pmtiles');
-let basemapSiteOpened = 0, storedBasemap = '';
+let basemapSiteOpened = 0, storedBasemap = '', basemapDiscover = false, basemapDialogs = 0;
 let layersObjects = null, layersSynthetic = false;
 // Четыре разнесённых маркера: классы переключаются по одному, поэтому каждый должен влиять только на свою клетку.
 const layerClasses = ['wall', 'roof', 'floor'];
@@ -75,13 +75,15 @@ app.whenReady().then(async () => {
 await fs.writeFile(path.join(output, 'runtime-ready.json'), JSON.stringify({ ready: app.isReady() }));
 let window;
 // Тайлы подложки идут бинарным ответом IPC, поэтому ветка поднимает сервис как десктоп: настройки и диалоги подставлены, SSH не вызывается.
-const service = createService({
+const buildService = () => createService({
   root, preview: !(mapBasemap || mapAtlas || serverPoll), outputDirectory: output,
   readSettings: async () => mapBasemap || mapAtlas ? { host: 'basemap.test', readOnly: true } : serverPoll ? { host: 'poll.test', pollEnabled: true, pollSeconds: 15, readOnly: true } : serverClock ? { host: 'clock.test', readOnly: true } : null, storeSettings: async () => {},
   chooseOpen: async () => original, chooseExport: async name => path.join(output, name),
-  chooseBasemap: async () => mapAtlas ? atlasArchive : basemapArchive, readBasemap: async () => storedBasemap, storeBasemap: async file => { storedBasemap = file; },
+  chooseBasemap: async () => { basemapDialogs += 1; return mapAtlas ? atlasArchive : basemapArchive; }, readBasemap: async () => storedBasemap, storeBasemap: async file => { storedBasemap = file; },
+  findBasemap: async () => basemapDiscover ? basemapArchive : '',
   openBasemapSite: () => { basemapSiteOpened += 1; },
 });
+let service = buildService();
 ipcMain.handle('control:invoke', async (event, method, args) => {
   if (event.sender !== window.webContents || event.senderFrame !== window.webContents.mainFrame) throw new Error('Invalid IPC source');
   if (serverClock && method === 'status') return fakeStatus();
@@ -765,13 +767,19 @@ try {
     const matches = cell => cell.pixel.slice(0, 3).every((value, i) => Math.abs(value - cell.color[i]) <= 1);
     await click('nav [aria-label="Редактор карты"]');
     await wait("()=>!!document.querySelector('.world-map.large canvas')?.dataset.view", 'map editor opened');
-    report.beforeAttach = await evaluate(`(()=>({attach:document.querySelector('.map-status button')?.textContent??null,toggle:document.querySelector('[aria-label="Подложка FICSIT Atlas"]')?.getAttribute('aria-pressed'),disabled:document.querySelector('[aria-label="Подложка FICSIT Atlas"]')?.disabled}))()`);
-    assert.equal(report.beforeAttach.attach, 'Подложить рельеф FICSIT Atlas');
+    report.beforeAttach = await evaluate(`(()=>({buttons:[...document.querySelectorAll('.map-status button')].map(button=>button.textContent),toggle:document.querySelector('[aria-label="Подложка FICSIT Atlas"]')?.getAttribute('aria-pressed'),disabled:document.querySelector('[aria-label="Подложка FICSIT Atlas"]')?.disabled}))()`);
+    assert.deepEqual(report.beforeAttach.buttons, ['Найти подложку FICSIT Atlas', 'Указать файл…'], 'the map must offer an automatic search next to the manual file choice');
     assert.equal(report.beforeAttach.disabled, true, 'the basemap layer must stay disabled until an archive is chosen');
     const empty = await readPixels();
     assert.equal(empty.every(cell => cell.pixel[3] === 0), true, 'tiles were painted before an archive was attached');
-    await click('.map-status button');
+    // Пустой поиск не должен срываться в окно выбора: пользователь читает подсказку, а не второй диалог.
+    await click('.basemap-find');
+    await wait("()=>document.querySelector('.toast')?.textContent.includes('Скачайте map_16cm.pmtiles')", 'the failed search explains where to get the archive');
+    assert.equal(basemapDialogs, 0, 'a failed search must not open the file dialog');
+    const manualDialogs = basemapDialogs;
+    await click('.basemap-attach');
     await wait("()=>document.querySelector('.toast')?.textContent.includes('Подложка ')", 'the basemap was attached');
+    assert.equal(basemapDialogs, manualDialogs + 1, 'the manual button must open the file dialog once');
     report.afterAttach = await evaluate(`(()=>({disabled:document.querySelector('[aria-label="Подложка FICSIT Atlas"]').disabled,attribution:document.querySelector('.basemap-site')?.textContent??null}))()`);
     assert.equal(report.afterAttach.disabled, false);
     assert.match(report.afterAttach.attribution, /FICSIT Atlas/);
@@ -814,6 +822,25 @@ try {
     await wait("()=>!!document.querySelector('.world-map.large canvas')?.dataset.view", 'map editor reopened');
     report.restored = await evaluate(`(()=>({attach:!!document.querySelector('.map-status button:not(.basemap-site)'),disabled:document.querySelector('[aria-label="Подложка FICSIT Atlas"]').disabled,attribution:document.querySelector('.basemap-site')?.textContent??null}))()`);
     assert.deepEqual({ attach: report.restored.attach, disabled: report.restored.disabled }, { attach: false, disabled: false }, 'the chosen archive must be reused after a reload without asking again');
+    // Новый сеанс без сохранённой привязки: архив лежит в типовом каталоге — подложка находится сама, окно выбора не открывается.
+    storedBasemap = ''; basemapDialogs = 0; basemapDiscover = true; service = buildService();
+    await new Promise(resolve => { window.webContents.once('did-finish-load', resolve); window.webContents.reload(); });
+    await wait("()=>document.querySelector('.save-caption strong')?.textContent==='ShowYourKungfu'", 'the app reloaded for the discovery phase');
+    await click('nav [aria-label="Редактор карты"]');
+    await wait("()=>!!document.querySelector('.world-map.large canvas')?.dataset.view", 'map editor reopened after discovery');
+    report.discovered = await evaluate(`(()=>({attach:!!document.querySelector('.map-status button:not(.basemap-site)'),disabled:document.querySelector('[aria-label="Подложка FICSIT Atlas"]').disabled,attribution:document.querySelector('.basemap-site')?.textContent??null}))()`);
+    report.discovered.stored = storedBasemap;
+    assert.deepEqual({ attach: report.discovered.attach, disabled: report.discovered.disabled, dialogs: basemapDialogs }, { attach: false, disabled: false, dialogs: 0 }, 'a fresh session must find the archive in the standard folders without a dialog');
+    // Тайлы приходят бинарным ответом IPC и рисуются не в первом кадре: как и при ручном выборе, ждём отрисовки.
+    let discovered = [];
+    for (let attempt = 0; attempt < 30; attempt += 1) {
+      discovered = await readPixels();
+      report.discoveredPainted = discovered.filter(cell => !cell.hole && matches(cell)).length;
+      if (report.discoveredPainted === discovered.length - 1) break;
+      await new Promise(resolve => setTimeout(resolve, 250));
+    }
+    assert.equal(report.discoveredPainted, discovered.length - 1, 'the discovered archive paints no tiles');
+    assert.ok(storedBasemap, 'the discovered path must be remembered for the next session');
     await screenshot('map-basemap.png');
     assert.equal(hash(await fs.readFile(original)), before, 'the original save must stay untouched');
     assert.deepEqual(errors, []);

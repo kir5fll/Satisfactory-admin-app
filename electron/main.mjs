@@ -26,9 +26,31 @@ app.whenReady().then(() => {
     catch (error) { if (error.code === 'ENOENT') return ''; throw new Error('Не удалось прочитать путь к подложке.'); }
   }
   async function storeBasemap(file) { await fs.writeFile(basemapPath, JSON.stringify({ file })); }
+  const appRoot = app.isPackaged ? process.resourcesPath : path.resolve(here, '..');
+  // Подложка ищется в типовых местах: в каталоге проекта, в загрузках и в документах. Берётся самый свежий архив —
+  // именно его пользователь скачал последним, а старые версии остаются лежать рядом.
+  const basemapDirectories = [path.join(appRoot, 'artefacts', 'map'), app.getPath('downloads'), app.getPath('documents')];
+  async function findBasemap() {
+    const found = [];
+    for (const directory of basemapDirectories) {
+      let names;
+      try { names = await fs.readdir(directory); }
+      catch (error) { if (error.code === 'ENOENT') continue; throw error; }
+      for (const name of names) {
+        if (path.extname(name).toLowerCase() !== '.pmtiles') continue;
+        const file = path.join(directory, name);
+        try {
+          const stat = await fs.stat(file);
+          if (stat.isFile()) found.push({ file, mtimeMs: stat.mtimeMs });
+        } catch { continue; }
+      }
+    }
+    found.sort((a, b) => b.mtimeMs - a.mtimeMs);
+    return found[0]?.file || '';
+  }
   const service = createService({
-    root: app.isPackaged ? process.resourcesPath : path.resolve(here, '..'),
-    development, outputDirectory: app.getPath('documents'), readSettings, storeSettings, readBasemap, storeBasemap,
+    root: appRoot,
+    development, outputDirectory: app.getPath('documents'), readSettings, storeSettings, readBasemap, storeBasemap, findBasemap,
     chooseBasemap: async () => { const result = await dialog.showOpenDialog(window, { title: 'Подложка FICSIT Atlas', filters: [{ name: 'FICSIT Atlas PMTiles', extensions: ['pmtiles'] }], properties: ['openFile'] }); return result.canceled ? null : result.filePaths[0]; },
     openBasemapSite: () => shell.openExternal('https://ficsit-atlas.com'),
     chooseOpen: async () => { const result = await dialog.showOpenDialog(window, { filters: [{ name: 'Satisfactory save', extensions: ['sav'] }], properties: ['openFile'] }); return result.canceled ? null : result.filePaths[0]; },
