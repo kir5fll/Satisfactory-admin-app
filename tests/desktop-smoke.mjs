@@ -496,12 +496,16 @@ try {
     await wait("()=>!document.querySelector('.busy-bar')", 'the boot work finished');
     report.bootToast = await evaluate("(()=>document.querySelector('.toast')?.textContent??null)()");
     report.boot = await auto();
-    assert.deepEqual([report.boot.state, report.boot.note], ['каждые 15 с', 'первый запрос через 15 с'], 'the strip must announce the configured period before the first cycle');
-    assert.equal(pollCalls, 0, 'nothing may be requested before the interval fires');
-    // Держим первый ответ дольше интервала: тик на 30-й секунде обязан пропуститься, а не поставить запрос в очередь.
+    assert.deepEqual([report.boot.state, report.boot.note], ['каждые 15 с', 'первый цикл уже идёт'], 'the strip must announce the configured period before the first cycle');
+    // Автоопрос не ждёт полного периода: как только профиль загружен, запрос уже летит.
+    const immediateDeadline = Date.now() + 5000;
+    while (!pollCalls && Date.now() < immediateDeadline) await new Promise(resolve => setTimeout(resolve, 50));
+    report.immediate = { calls: pollCalls, active: pollInFlight };
+    assert.deepEqual(report.immediate, { calls: 1, active: 1 }, 'the first automatic request must start as soon as the profile is ready');
+    // Держим первый ответ дольше интервала: тик на 15-й секунде обязан пропуститься, а не поставить запрос в очередь.
     await new Promise(resolve => setTimeout(resolve, 17000));
     report.inFlight = { calls: pollCalls, active: pollInFlight };
-    assert.equal(report.inFlight.active, 1, 'the first automatic request should still be running');
+    assert.deepEqual(report.inFlight, { calls: 1, active: 1 }, 'a period tick during an in-flight request must be skipped');
     await new Promise(resolve => setTimeout(resolve, 14000));
     pollRelease();
     await wait("()=>[...document.querySelectorAll('.last-check strong')].some(node=>node.textContent==='сбой связи')", 'the failed cycle reached the strip');
@@ -529,13 +533,43 @@ try {
     // Поле с min/max не пропускает короткое значение через форму, поэтому граница проверяется прямым вызовом сервиса.
     await assert.rejects(service.invoke('saveSettings', { profile: { pollSeconds: 5 } }), /Период опроса — целое число от 15 до 3600/, 'the desktop service must refuse a period below the SSH budget');
     assert.equal((await service.invoke('getSettings')).pollSeconds, 15, 'a rejected save must not change the stored period');
-    await change('[aria-label="Период автоопроса в секундах"]', 20);
-    await click('.settings-form .primary');
-    await wait("()=>document.querySelector('.toast')?.textContent.includes('Подключение сохранено')", 'the new period was accepted');
+    // Выключенный автоопрос снимает таймер и строку в полосе состояния: включение обязано дать цикл сразу, без ожидания периода.
+    await click('[aria-label="Опрашивать сервер автоматически"]');
     await click('nav [aria-label="Пульт сервера"]');
-    await wait("()=>[...document.querySelectorAll('.last-check strong')].some(node=>node.textContent==='каждые 20 с')", 'the interval restarted with the new period');
+    await wait("()=>!!document.querySelector('.metrics')", 'the overview rendered');
+    report.offBlock = await auto();
+    assert.equal(report.offBlock, null, 'disabling polling must remove the auto-poll block');
+    await click('nav [aria-label="Подключение"]');
+    await wait("()=>!!document.querySelector('.poll-seconds')");
+    const beforeEnable = pollCalls;
+    await click('[aria-label="Опрашивать сервер автоматически"]');
+    await new Promise(resolve => setTimeout(resolve, 300));
+    assert.equal(pollCalls, beforeEnable + 1, 'turning polling on must start a cycle without waiting for the period');
+    // Длинный период нужен, чтобы тик интервала не попал в окно замеров ниже.
+    // Отсчёт ведём до клика: цикл стартует сразу после ответа сервиса, ещё до того, как тост появится в DOM.
+    const beforeSave = pollCalls;
+    await change('[aria-label="Период автоопроса в секундах"]', 3600);
+    await click('.settings-form .primary');
+    await wait("()=>document.querySelector('.toast')?.textContent.includes('Подключение сохранено')", 'the long period was accepted');
+    await new Promise(resolve => setTimeout(resolve, 300));
+    report.saveCalls = pollCalls - beforeSave;
+    assert.equal(report.saveCalls, 1, 'saving the connection must run an automatic cycle right away');
+    await click('nav [aria-label="Пульт сервера"]');
+    await wait("()=>[...document.querySelectorAll('.last-check strong')].some(node=>node.textContent==='каждые 3600 с')", 'the strip follows the saved period');
     report.restart = await auto();
-    assert.equal(report.restart.note, 'первый запрос через 20 с', 'restarting the interval clears the previous cycle result');
+    assert.match(report.restart.note, /последний цикл/, 'the saved cycle must fill the strip instead of clearing it');
+    // Правка поля без сохранения перезапускает только таймер: запросы к серверу идут по кнопке «Сохранить подключение».
+    await click('nav [aria-label="Подключение"]');
+    await wait("()=>!!document.querySelector('.poll-seconds')");
+    await change('[aria-label="Период автоопроса в секундах"]', 120);
+    await new Promise(resolve => setTimeout(resolve, 500));
+    report.editCalls = pollCalls - beforeSave - report.saveCalls;
+    assert.equal(report.editCalls, 0, 'editing the period without saving must not add requests');
+    await click('.settings-form .primary');
+    await wait("()=>document.querySelector('.toast')?.textContent.includes('Подключение сохранено')", 'the second period was accepted');
+    await new Promise(resolve => setTimeout(resolve, 300));
+    report.secondSaveCalls = pollCalls - beforeSave - report.saveCalls - report.editCalls;
+    assert.equal(report.secondSaveCalls, 1, 'the second save must cycle again');
     report.callsAtExit = pollCalls;
     assert.deepEqual(errors, []);
     console.log(JSON.stringify(report));
