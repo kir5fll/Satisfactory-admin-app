@@ -32,10 +32,10 @@ app.whenReady().then(async () => {
       const timer = setTimeout(() => { observer.disconnect(); reject(new Error('Application startup timeout')); }, 25000);
       check();
     })`);
-    assert.equal(await window.webContents.executeJavaScript('document.querySelector(".update-operation").disabled'), true);
+    assert.equal(await window.webContents.executeJavaScript('document.querySelector(".update-operation").disabled'), false);
     const settings = await window.webContents.executeJavaScript("window.desktop.invoke('getSettings')");
     assert.equal(settings.host, '127.0.0.1');
-    assert.equal(settings.readOnly, true);
+    assert.equal(settings.readOnly, false);
     assert.equal(settings.hasPassword, true);
     assert.equal(settings.hasAdminPassword, true);
     assert.equal(settings.password, undefined);
@@ -44,7 +44,7 @@ app.whenReady().then(async () => {
     assert.deepEqual(errors, []);
     const image = await window.webContents.capturePage();
     await fs.writeFile(path.join(output, 'application-launch.png'), image.toPNG());
-    const result = { actualEntryPoint: true, electron: process.versions.electron, realSaveLoaded: true, updatesLocked: true, serverCalls: 0, rendererErrors: 0 };
+    const result = { actualEntryPoint: true, electron: process.versions.electron, realSaveLoaded: true, writeModeFromProfile: true, serverCalls: 0, rendererErrors: 0 };
     await fs.writeFile(path.join(output, 'app-launch-result.json'), JSON.stringify(result, null, 2));
     console.log(JSON.stringify(result));
     app.exit(0);
