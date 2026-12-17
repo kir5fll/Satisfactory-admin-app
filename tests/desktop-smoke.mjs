@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import { createService } from '../lib/service.mjs';
 import { fixtureColor, viewport, writeFixturePmtiles } from './pmtiles-fixture.mjs';
-import { filterLevels, filterPoints, NO_LEVEL } from '../src/map-filters.js';
+import { filterLevels, filterPoints, heightBands, NO_LEVEL } from '../src/map-filters.js';
 
 const root = path.resolve('.');
 const output = path.join(root, 'test-output');
@@ -593,6 +593,10 @@ try {
     const selectOption = (selector, value) => evaluate(`(()=>{const el=document.querySelector(${JSON.stringify(selector)});Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype,'value').set.call(el,${JSON.stringify(String(value))});el.dispatchEvent(new Event('change',{bubbles:true}));})()`);
     await click('nav [aria-label="Редактор карты"]');
     await wait("()=>!!document.querySelector('.world-map.large canvas')?.dataset.view && !!document.querySelector('.map-count')", 'map editor opened');
+    // Фильтры обязаны стоять под холстом, а не лежать поверх него: сверяем геометрию, а не только наличие панели.
+    report.stack = await evaluate(`(()=>{const canvas=document.querySelector('.world-map.large canvas').getBoundingClientRect(),bar=document.querySelector('.map-controls').getBoundingClientRect();return {canvasBottom:Math.round(canvas.bottom),barTop:Math.round(bar.top),labels:[...document.querySelectorAll('.map-controls [aria-label]')].map(node=>node.getAttribute('aria-label'))};})()`);
+    assert.ok(report.stack.barTop >= report.stack.canvasBottom - 1, `the filter panel overlaps the map canvas: ${JSON.stringify(report.stack)}`);
+    assert.deepEqual(report.stack.labels, ['Слой карты', 'Скрыть стены', 'Скрыть крыши', 'Скрыть пол', 'Показывать постройки по уровням'], `every filter must live in the panel below the map: ${JSON.stringify(report.stack.labels)}`);
     await click('[aria-label="Показывать постройки по уровням"]');
     await wait("()=>document.querySelectorAll('.level-chip').length", 'the level chips appeared');
     report.real = { total: levelsObjects.length, chips: await chips(), note: await evaluate("(()=>document.querySelector('.map-levels-note')?.textContent??null)()") };
@@ -609,6 +613,24 @@ try {
     await clickChip(0);
     await settle();
     assert.equal((await caption()).shown, before.shown, 'returning the level must restore the caption');
+    // «Скрыть все» прячет все пояса кадра, а не только показанные чипы: сверяем с лестницей, собранной здесь же.
+    const frame = await evaluate("(()=>document.querySelector('.world-map.large canvas').dataset.view)()");
+    const [fx, fy, fw, fh] = frame.split(' ').map(value => Math.round(Number(value) / 2000) * 2000);
+    const expectedHidden = heightBands(levelsObjects.filter(point => point.position), { x: fx, y: fy, w: fw, h: fh }, 600).reduce((sum, band) => sum + band.count, 0);
+    await click('.map-levels-hide');
+    await settle();
+    const off = await caption();
+    report.hideAll = { expected: expectedHidden, hidden: before.shown - off.shown, text: off.text };
+    assert.equal(report.hideAll.hidden, expectedHidden, 'the hide-all button must drop exactly the levels the ladder counts');
+    assert.equal(await evaluate("(()=>[...document.querySelectorAll('.level-chip')].every(chip=>chip.classList.contains('off')))()"), true, 'hide-all left a chip marked as shown');
+    report.hideState = await evaluate("(()=>({hide:document.querySelector('.map-levels-hide').disabled,show:document.querySelector('.map-levels-reset').disabled}))()");
+    assert.deepEqual(report.hideState, { hide: true, show: false }, 'with every level hidden only show-all may stay enabled');
+    await click('.map-levels-reset');
+    await settle();
+    report.shownAgain = (await caption()).text;
+    assert.equal((await caption()).shown, before.shown, 'the show-all button must return every level');
+    report.showState = await evaluate("(()=>({hide:document.querySelector('.map-levels-hide').disabled,show:document.querySelector('.map-levels-reset').disabled}))()");
+    assert.deepEqual(report.showState, { hide: false, show: true }, 'and with everything shown only hide-all may stay enabled');
     levelsSynthetic = true;
     await new Promise(resolve => { window.webContents.once('did-finish-load', resolve); window.webContents.reload(); });
     await wait("()=>document.querySelector('.save-caption strong')?.textContent==='ShowYourKungfu'", 'the app reloaded with four markers');
