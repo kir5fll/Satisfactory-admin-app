@@ -85,15 +85,18 @@ test('closed workers reject requests immediately', async () => {
 test('invalid save is rejected instead of partially interpreted', async () => {
   await assert.rejects(SaveDocument.load(Buffer.from('not a save'), 'bad.sav'));
 });
-test('development blocks writes even after unlocking and settings reject nonboolean flags', async () => {
-  const service = createService({ root, development: true, readSettings: async () => ({ host: '127.0.0.1', readOnly: false }), storeSettings: async () => {} });
-  let profile = await service.invoke('getSettings');
-  assert.equal(profile.mutationsBlocked, true);
-  profile = await service.invoke('saveSettings', { profile: { ...profile, readOnly: false } });
-  await assert.rejects(service.invoke('updateServer', { confirmation: 'CONFIRM' }), /только чтения/);
-  await assert.rejects(service.invoke('setPlayerLimit', { limit: 8, confirmation: 'CONFIRM' }), /только чтения/);
-  await assert.rejects(service.invoke('saveSettings', { profile: { ...profile, allowSelfSigned: 'false' } }), /boolean/);
-  await assert.rejects(service.invoke('saveSettings', { profile: { ...profile, readOnly: 0 } }), /boolean/);
+test('only the browser preview blocks writes; the desktop app keeps the saved mode but still needs a pinned key', async () => {
+  const desktop = createService({ root, readSettings: async () => ({ host: '127.0.0.1', readOnly: false }), storeSettings: async () => {} });
+  const profile = await desktop.invoke('getSettings');
+  assert.deepEqual([profile.readOnly, profile.mutationsBlocked], [false, false], 'the saved write mode survives startup');
+  await assert.rejects(desktop.invoke('updateServer', { confirmation: 'CONFIRM' }), /отпечаток/);
+  await assert.rejects(desktop.invoke('setPlayerLimit', { limit: 8, confirmation: 'CONFIRM' }), /Game.ini/);
+  await assert.rejects(desktop.invoke('saveSettings', { profile: { ...profile, allowSelfSigned: 'false' } }), /boolean/);
+  await assert.rejects(desktop.invoke('saveSettings', { profile: { ...profile, readOnly: 0 } }), /boolean/);
+  const preview = createService({ root, preview: true, readSettings: async () => ({ host: '127.0.0.1', readOnly: false }) });
+  assert.equal((await preview.invoke('getSettings')).mutationsBlocked, true);
+  await assert.rejects(preview.invoke('updateServer', { confirmation: 'CONFIRM' }), /только чтения/);
+  await assert.rejects(preview.invoke('setPlayerLimit', { limit: 8, confirmation: 'CONFIRM' }), /только чтения/);
 });
 
 test('public settings never expose credentials', () => {

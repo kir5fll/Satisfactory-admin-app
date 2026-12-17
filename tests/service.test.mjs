@@ -104,3 +104,21 @@ test('the update plan mirrors the compose sequence of the configured directory',
   const preview = await service({ preview: true });
   try { assert.equal((await preview.instance.invoke('updatePlan')).blocked, true); } finally { await preview.cleanup(); }
 });
+
+// Право менять сервер — настройка пользователя: режим разработки его не переопределяет.
+test('the desktop service keeps the saved write mode and only the preview blocks mutations', async () => {
+  const desktop = await service({ readSettings: async () => ({ host: 'srv.test', readOnly: false }) });
+  try {
+    const settings = await desktop.instance.invoke('getSettings');
+    assert.deepEqual([settings.readOnly, settings.mutationsBlocked], [false, false]);
+    assert.equal((await desktop.instance.invoke('updatePlan')).blocked, false);
+    await assert.rejects(desktop.instance.invoke('updateServer', { confirmation: 'как-нибудь' }), /подтверждения/);
+  } finally { await desktop.cleanup(); }
+  const fresh = await service({});
+  try { assert.equal((await fresh.instance.invoke('getSettings')).readOnly, true, 'a first run starts read-only'); } finally { await fresh.cleanup(); }
+  const preview = await service({ preview: true });
+  try {
+    assert.equal((await preview.instance.invoke('getSettings')).mutationsBlocked, true);
+    await assert.rejects(preview.instance.invoke('containerInfo'), /десктопном приложении/);
+  } finally { await preview.cleanup(); }
+});

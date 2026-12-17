@@ -50,7 +50,7 @@ app.whenReady().then(() => {
   }
   const service = createService({
     root: appRoot,
-    development, outputDirectory: app.getPath('documents'), readSettings, storeSettings, readBasemap, storeBasemap, findBasemap,
+    outputDirectory: app.getPath('documents'), readSettings, storeSettings, readBasemap, storeBasemap, findBasemap,
     chooseBasemap: async () => { const result = await dialog.showOpenDialog(window, { title: 'Подложка FICSIT Atlas', filters: [{ name: 'FICSIT Atlas PMTiles', extensions: ['pmtiles'] }], properties: ['openFile'] }); return result.canceled ? null : result.filePaths[0]; },
     openBasemapSite: () => shell.openExternal('https://ficsit-atlas.com'),
     chooseOpen: async () => { const result = await dialog.showOpenDialog(window, { filters: [{ name: 'Satisfactory save', extensions: ['sav'] }], properties: ['openFile'] }); return result.canceled ? null : result.filePaths[0]; },
