@@ -14,12 +14,16 @@ const mapPan = process.argv.includes('--map-pan');
 const mapInput = process.argv.includes('--map-input');
 const mapWheel = process.argv.includes('--map-wheel');
 const mapBasemap = process.argv.includes('--map-basemap');
+// Режим с настоящим архивом FICSIT Atlas: путь к скачанному .pmtiles передаётся аргументом, как ресурсы в packaged-save-smoke.
+const atlasArgument = process.argv.indexOf('--map-atlas');
+const mapAtlas = atlasArgument >= 0;
+const atlasArchive = mapAtlas ? path.resolve(process.argv[atlasArgument + 1] || '') : '';
 let selectionPhase = 'overlap', selectionMarkers = [], partial = null;
 const original = path.join(root, 'saved-games-origin/ShowYourKungfu_131226-010429.sav');
 const basemapArchive = path.join(output, 'basemap-viewport.pmtiles');
 let basemapSiteOpened = 0, storedBasemap = '';
 const hash = buffer => crypto.createHash('sha256').update(buffer).digest('hex');
-const profileDirectory = path.join(output, mapBasemap ? 'map-basemap-profile' : mapSelection ? 'map-selection-profile' : mapPan ? 'map-pan-profile' : mapInput ? 'map-input-profile' : mapWheel ? 'map-wheel-profile' : mapFixture ? 'map-fixture-profile' : 'desktop-profile');
+const profileDirectory = path.join(output, mapAtlas ? 'map-atlas-profile' : mapBasemap ? 'map-basemap-profile' : mapSelection ? 'map-selection-profile' : mapPan ? 'map-pan-profile' : mapInput ? 'map-input-profile' : mapWheel ? 'map-wheel-profile' : mapFixture ? 'map-fixture-profile' : 'desktop-profile');
 await fs.mkdir(profileDirectory, { recursive: true });
 app.setPath('userData', profileDirectory);
 // Окно теста перекрывается другими, а скрытое окно Chromium перестаёт выдавать кадры — пиксельные проверки повисают на устаревшем рисунке.
@@ -27,16 +31,17 @@ app.commandLine.appendSwitch('disable-backgrounding-occluded-windows');
 app.commandLine.appendSwitch('disable-renderer-backgrounding');
 const before = hash(await fs.readFile(original));
 if (mapBasemap) await writeFixturePmtiles(basemapArchive, { grid: viewport });
+if (mapAtlas) assert.ok(await fs.stat(atlasArchive).then(stat => stat.isFile()).catch(() => false), 'Передайте путь к скачанному архиву: --map-atlas <файл .pmtiles>');
 await fs.writeFile(path.join(output, 'runtime-start.json'), JSON.stringify({ electron: process.versions.electron, argv: process.argv, resources: process.resourcesPath }));
 app.whenReady().then(async () => {
 await fs.writeFile(path.join(output, 'runtime-ready.json'), JSON.stringify({ ready: app.isReady() }));
 let window;
 // Тайлы подложки идут бинарным ответом IPC, поэтому ветка поднимает сервис как десктоп: настройки и диалоги подставлены, SSH не вызывается.
 const service = createService({
-  root, preview: !mapBasemap, outputDirectory: output,
-  readSettings: async () => mapBasemap ? { host: 'basemap.test', readOnly: true } : null, storeSettings: async () => {},
+  root, preview: !(mapBasemap || mapAtlas), outputDirectory: output,
+  readSettings: async () => mapBasemap || mapAtlas ? { host: 'basemap.test', readOnly: true } : null, storeSettings: async () => {},
   chooseOpen: async () => original, chooseExport: async name => path.join(output, name),
-  chooseBasemap: async () => basemapArchive, readBasemap: async () => storedBasemap, storeBasemap: async file => { storedBasemap = file; },
+  chooseBasemap: async () => mapAtlas ? atlasArchive : basemapArchive, readBasemap: async () => storedBasemap, storeBasemap: async file => { storedBasemap = file; },
   openBasemapSite: () => { basemapSiteOpened += 1; },
 });
 ipcMain.handle('control:invoke', async (event, method, args) => {
@@ -365,6 +370,66 @@ try {
     report.performance = await evaluate(`(async()=>{const invoke=window.desktop.invoke,mark=async(label,action)=>{const t0=performance.now();await action();return [label,Math.round(performance.now()-t0)];};const out=[];await invoke('listObjects',{search:'Build',page:0});out.push(await mark('listObjects first',()=>invoke('listObjects',{search:'Build',page:0})));out.push(await mark('listObjects warm',async()=>{for(let i=0;i<5;i+=1)await invoke('listObjects',{search:'Build',page:0});}));out[1][1]=Math.round(out[1][1]/5);out.push(await mark('getObject',()=>invoke('getObject',{id:document.querySelector('.map-object-fallback .object-row')?.dataset.objectId})));const target=await invoke('getObject',{id:document.querySelector('.map-object-fallback .object-row')?.dataset.objectId});const redraw=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>setTimeout(resolve,30))));let editReplyMs=null,editFrameMs=null;if(target?.position){const shift=async delta=>{const t=performance.now();const reply=await invoke('editObject',{id:target.id,position:{x:target.position.x+delta,y:target.position.y,z:target.position.z}});const kb=Math.round(JSON.stringify(reply).length/1024);return [Math.round(performance.now()-t),kb];};const applied=await shift(1000);out.push(['editObject ms/kb',applied[0]+' / '+applied[1]]);const t3=performance.now();await redraw();editFrameMs=Math.round(performance.now()-t3);await shift(-1000);const t4=performance.now();await redraw();out.push(['edit repaint ms',Math.round(performance.now()-t4)]);}const canvas=document.querySelector('.world-map.large canvas');const frames=[];document.querySelector('[aria-label="Увеличить карту"]').click();const t0=performance.now();await redraw();frames.push(Math.round(performance.now()-t0));document.querySelector('[aria-label="Уменьшить карту"]').click();const t1=performance.now();await redraw();frames.push(Math.round(performance.now()-t1));const direct=[];for(let round=0;round<3;round+=1){const t2=performance.now();document.querySelector('[aria-label=\"Перемещать карту мышью\"]').click();await redraw();direct.push(Math.round(performance.now()-t2));}return {calls:out,editFrameMs,mapFrameMs:frames,paintFrameMs:direct};})()`);
     console.log(JSON.stringify(report));
     await screenshot('map-input.png');
+    window.destroy(); app.exit(0); return;
+  }
+  if (mapAtlas) {
+    const report = {}; partial = report;
+    // Подложка рисуется с альфой 0.85 (217), а сетка, символы и провода поверх неё — либо непрозрачные (255),
+    // либо заметно слабее (119 и 51). Полоса 180–240 отделяет пиксели рельефа от всего остального.
+    const coverage = border => evaluate(`(()=>{const canvas=document.querySelector('.world-map.large canvas'),rect=canvas.getBoundingClientRect(),view=canvas.dataset.view.split(' ').map(Number),scale=Math.min(rect.width/view[2],rect.height/view[3]),ox=(rect.width-view[2]*scale)/2,oy=(rect.height-view[3]*scale)/2,ratio=canvas.width/rect.width,data=canvas.getContext('2d').getImageData(0,0,canvas.width,canvas.height).data,border=${JSON.stringify(border)};let painted=0,sampled=0,overlapPainted=0,overlapSampled=0,west=1e12,north=1e12,east=-1e12,south=-1e12;const colors=new Set();for(let py=0;py<canvas.height;py+=2)for(let px=0;px<canvas.width;px+=2){const wx=view[0]+(px/ratio-ox)/scale,wy=view[1]+(py/ratio-oy)/scale,inside=wx>=border.west&&wx<=border.east&&wy>=border.north&&wy<=border.south;sampled++;if(inside)overlapSampled++;const i=(py*canvas.width+px)*4,a=data[i+3];if(a<180||a>240)continue;painted++;if(inside)overlapPainted++;if(wx<west)west=wx;if(wx>east)east=wx;if(wy<north)north=wy;if(wy>south)south=wy;if(colors.size<4000)colors.add(data[i]+','+data[i+1]+','+data[i+2]);}return {painted,sampled,overlapPainted,overlapSampled,bbox:[west,north,east,south],colors:colors.size,view,size:[canvas.width,canvas.height]};})()`);
+    const settle = async border => {
+      let cells = null, previous = -1;
+      for (let attempt = 0; attempt < 80; attempt += 1) {
+        cells = await coverage(border);
+        if (cells.painted === previous && cells.painted > cells.sampled * .2) break;
+        previous = cells.painted;
+        await new Promise(resolve => setTimeout(resolve, 300));
+      }
+      return cells;
+    };
+    await click('nav [aria-label="Редактор карты"]');
+    await wait("()=>!!document.querySelector('.world-map.large canvas')?.dataset.view", 'map editor opened');
+    await click('.map-status button');
+    await wait("()=>document.querySelector('.toast')?.textContent.includes('Подложка ')", 'the real archive was attached');
+    report.state = await service.invoke('basemapState');
+    assert.equal(report.state.file, atlasArchive);
+    assert.equal(report.state.info.format, 'avif', 'the real archive stores AVIF tiles');
+    const level = report.state.grid.levels.at(-1), border = report.state.grid.border, span = level.span;
+    report.grid = { zoom: level.zoom, span, across: level.across, origin: report.state.grid.origin, border };
+    const cells = await settle(border);
+    report.coverage = cells;
+    assert.ok(cells.painted > cells.sampled * .2, `the relief covers too little of the frame: ${JSON.stringify(cells)}`);
+    assert.ok(cells.colors > 200, `AVIF tiles did not decode into real imagery: ${cells.colors} distinct colors`);
+    const [west, north, east, south] = cells.bbox;
+    // Тайл, пересекающий границу архива, красит свой квадрат целиком — допуск в один тайл, не больше.
+    assert.ok(west >= border.west - span && east <= border.east + span && north >= border.north - span && south <= border.south + span, `the painted relief escapes the archive border: ${JSON.stringify(cells.bbox)} vs ${JSON.stringify(border)}`);
+    const overlap = { west: Math.max(cells.view[0], border.west), north: Math.max(cells.view[1], border.north), east: Math.min(cells.view[0] + cells.view[2], border.east), south: Math.min(cells.view[1] + cells.view[3], border.south) };
+    report.overlap = overlap;
+    assert.ok((east - west) * (south - north) >= (overlap.east - overlap.west) * (overlap.south - overlap.north) * .9, `the relief does not span the visible part of the archive: ${JSON.stringify(cells.bbox)}`);
+    assert.ok(cells.overlapPainted > cells.overlapSampled * .5, `too few relief pixels inside the archive border: ${JSON.stringify(cells)}`);
+    report.atlasZoomFrameMs = [];
+    for (let step = 0; step < 6; step += 1) report.atlasZoomFrameMs.push(await evaluate('new Promise(resolve=>{const t=performance.now();document.querySelector(\'[aria-label="Увеличить карту"]\').click();requestAnimationFrame(()=>requestAnimationFrame(()=>resolve(Math.round(performance.now()-t))));})'));
+    assert.ok(Math.max(...report.atlasZoomFrameMs) < 400, `a zoom step over the real archive took ${JSON.stringify(report.atlasZoomFrameMs)} ms`);
+    await click('[aria-label="Подложка FICSIT Atlas"]');
+    await wait("()=>document.querySelector('[aria-label=\"Подложка FICSIT Atlas\"]').getAttribute('aria-pressed')==='false'", 'the basemap layer turned off');
+    await new Promise(resolve => setTimeout(resolve, 300));
+    report.offPainted = (await coverage(border)).painted;
+    // Сглаженные края символов и сетки дают единичные пиксели в той же полосе альфы, поэтому ноль здесь недостижим:
+    // исчезнуть должна вся подложка, а не шум от рисованных поверх неё значков.
+    assert.ok(report.offPainted < cells.painted * .01, `${report.offPainted} relief pixels remain with the layer off`);
+    await new Promise(resolve => { window.webContents.once('did-finish-load', resolve); window.webContents.reload(); });
+    await wait("()=>document.querySelector('.save-caption strong')?.textContent==='ShowYourKungfu'", 'the app reloaded');
+    await click('nav [aria-label="Редактор карты"]');
+    await wait("()=>!!document.querySelector('.world-map.large canvas')?.dataset.view", 'map editor reopened');
+    report.restored = await evaluate(`(()=>({attach:!!document.querySelector('.map-status button:not(.basemap-site)'),disabled:document.querySelector('[aria-label="Подложка FICSIT Atlas"]').disabled}))()`);
+    assert.deepEqual(report.restored, { attach: false, disabled: false }, 'the real archive must be reused after a reload');
+    report.restoredCoverage = await settle(border);
+    assert.ok(report.restoredCoverage.painted > report.restoredCoverage.sampled * .2, 'the relief did not come back after a reload');
+    await screenshot('map-atlas.png');
+    assert.equal(hash(await fs.readFile(original)), before, 'the original save must stay untouched');
+    assert.deepEqual(errors, []);
+    await fs.writeFile(path.join(output, 'atlas-result.json'), JSON.stringify(report, null, 2));
+    console.log(JSON.stringify(report));
     window.destroy(); app.exit(0); return;
   }
   if (mapBasemap) {
