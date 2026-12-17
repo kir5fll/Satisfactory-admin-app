@@ -4,7 +4,7 @@ import path from 'node:path';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import { createService } from '../lib/service.mjs';
-import { UPDATE_STEPS } from '../lib/server.mjs';
+import { updateSteps } from '../lib/server.mjs';
 import { fixtureColor, viewport, writeFixturePmtiles } from './pmtiles-fixture.mjs';
 import { filterLevels, filterPoints, heightBands, NO_LEVEL } from '../src/map-filters.js';
 
@@ -30,8 +30,13 @@ const original = path.join(root, 'saved-games-origin/ShowYourKungfu_131226-01042
 const basemapArchive = path.join(output, 'basemap-viewport.pmtiles');
 let basemapSiteOpened = 0, storedBasemap = '', basemapDiscover = false, basemapDialogs = 0;
 // Обновление сервера подменяется на этой стороне: команды не отправляются, а прогресс приходит тем же каналом, что и в настоящем сервисе.
+// Каталог берётся из профиля по умолчанию, поэтому план в интерфейсе и последовательность событий совпадают с настоящим.
+const updateDirectory = '/home/user/satisfactory';
+const updatePlan = updateSteps({ directory: updateDirectory });
 let updateFailureAt = null;
 const updateEvents = [];
+let containerInfoCalls = 0;
+const manifestInfo = { container: 'factory-satisfactory-server-1', file: `${updateDirectory}/docker-compose.yml`, service: 'satisfactory-server', project: 'factory' };
 let layersObjects = null, layersSynthetic = false;
 // Четыре разнесённых маркера: классы переключаются по одному, поэтому каждый должен влиять только на свою клетку.
 const layerClasses = ['wall', 'roof', 'floor'];
@@ -48,6 +53,7 @@ const clockEpoch = 1765000000123;
 let clockAnswer = 'ok';
 const fakeStatus = () => ({
   state: { Running: true, Status: 'running' },
+  containerName: manifestInfo.container, containerSource: 'manifest', composeFile: manifestInfo.file, composeService: manifestInfo.service,
   container: { CPUPerc: '12.5%', MemUsage: '2 GiB / 8 GiB' },
   host: { memoryTotal: 8e9, memoryUsed: 4e9, memoryAvailable: 3e9, diskTotal: 1e11, diskUsed: 4e10, load: 'up 3 days, 4:12' },
   serverTime: clockAnswer === 'ok' ? { epochMs: clockEpoch, zone: 'UTC' } : null,
@@ -81,8 +87,8 @@ await fs.writeFile(path.join(output, 'runtime-ready.json'), JSON.stringify({ rea
 let window;
 // Обновление подменяется здесь: SSH не вызывается, а прогресс приходит тем же каналом control:progress, что и в настоящем сервисе.
 async function emitUpdateSequence() {
-  for (const [index, command] of UPDATE_STEPS.entries()) {
-    const start = { step: index, command, status: 'running', output: '' };
+  for (const [index, step] of updatePlan.entries()) {
+    const start = { step: index, command: step.command, status: 'running', output: '' };
     updateEvents.push(start); window.webContents.send('control:progress', start);
     await new Promise(resolve => setTimeout(resolve, 200));
     const failed = updateFailureAt === index;
@@ -95,7 +101,7 @@ async function emitUpdateSequence() {
 // Тайлы подложки идут бинарным ответом IPC, поэтому ветка поднимает сервис как десктоп: настройки и диалоги подставлены, SSH не вызывается.
 const buildService = () => createService({
   root, preview: !(mapBasemap || mapAtlas || serverPoll || serverUpdate), outputDirectory: output,
-  readSettings: async () => mapBasemap || mapAtlas ? { host: 'basemap.test', readOnly: true } : serverPoll ? { host: 'poll.test', pollEnabled: true, pollSeconds: 15, readOnly: true } : serverUpdate ? { host: 'update.test', readOnly: true } : serverClock ? { host: 'clock.test', readOnly: true } : null, storeSettings: async () => {},
+  readSettings: async () => mapBasemap || mapAtlas ? { host: 'basemap.test', readOnly: true } : serverPoll ? { host: 'poll.test', pollEnabled: true, pollSeconds: 15, readOnly: true } : serverUpdate ? { host: 'update.test', directory: updateDirectory, readOnly: true } : serverClock ? { host: 'clock.test', readOnly: true } : null, storeSettings: async () => {},
   chooseOpen: async () => original, chooseExport: async name => path.join(output, name),
   chooseBasemap: async () => { basemapDialogs += 1; return mapAtlas ? atlasArchive : basemapArchive; }, readBasemap: async () => storedBasemap, storeBasemap: async file => { storedBasemap = file; },
   findBasemap: async () => basemapDiscover ? basemapArchive : '',
@@ -109,6 +115,8 @@ ipcMain.handle('control:invoke', async (event, method, args) => {
   if (serverPoll && method === 'status') return pollStatus();
   if ((serverClock || serverPoll) && method === 'game') return { serverGameState: { numConnectedPlayers: 2, playerLimit: 4, averageTickRate: 60.1, isGamePaused: false } };
   if (serverUpdate && method === 'updateServer') return emitUpdateSequence();
+  // Манифест Compose читается по SSH: ветка подставляет результат, не касаясь сервера.
+  if (serverUpdate && method === 'containerInfo') { containerInfoCalls += 1; return manifestInfo; }
   const result = await service.invoke(method, args);
   if (mapSelection && method === 'loadSample') {
     if (selectionPhase.startsWith('overlap')) {
@@ -543,14 +551,25 @@ try {
     await click('nav [aria-label="Подключение"]');
     await wait("()=>!!document.querySelector('.update-run')", 'the update section opened');
     report.plan = await steps();
-    assert.deepEqual(report.plan.map(step => step.command), UPDATE_STEPS, 'the settings section must show the exact documented sequence');
+    assert.deepEqual(report.plan.map(step => step.command), updatePlan.map(step => step.command), 'the settings section must show the exact documented sequence');
+    assert.ok(report.plan.every(step => step.command.startsWith(`cd ${updateDirectory} && sudo docker compose `)), `every compose command must run from the manifest directory: ${JSON.stringify(report.plan.map(step => step.command))}`);
     assert.deepEqual(report.plan.map(step => step.status), ['', '', ''], 'no step may look finished before the update starts');
+    // Имя контейнера приходит из манифеста, а не из поля настроек: устаревшее значение должно быть перезаписано.
+    await click('.manifest-read');
+    await wait("()=>document.querySelector('.toast')?.textContent.includes('docker-compose.yml')", 'the manifest answer must be confirmed in the toast');
+    report.container = await evaluate("(()=>({value:document.querySelector('[aria-label=\"Контейнер Docker\"]')?.value??null,toast:document.querySelector('.toast')?.textContent??null}))()");
+    assert.equal(report.container.value, manifestInfo.container, 'the manifest container name must land in the settings field');
+    assert.match(report.container.toast, /Сохраните подключение/);
+    assert.equal(containerInfoCalls, 1, 'the button must read the manifest exactly once');
+    await screenshot('server-update-manifest.png');
     report.locked = await evaluate("(()=>({text:document.querySelector('.update-run').textContent,disabled:document.querySelector('.update-run').disabled}))()");
     assert.deepEqual(report.locked, { text: 'Обновление заблокировано режимом только чтения', disabled: true }, 'read-only mode must keep the update button unavailable');
     await screenshot('server-update-locked.png');
     await click('[aria-label="Только чтение сервера"]');
     await click('.settings-form .primary');
     await wait("()=>document.querySelector('.toast')?.textContent.includes('Подключение сохранено')", 'the settings were saved');
+    report.planAfterSave = await steps();
+    assert.deepEqual(report.planAfterSave.map(step => step.command), updatePlan.map(step => step.command), 'saving the connection must reload the plan for the stored directory');
     await wait("()=>document.querySelector('.update-run').disabled===false", 'the update button unlocked with the settings');
     await click('.update-run');
     await wait("()=>!!document.querySelector('.modal')", 'the confirmation opened');

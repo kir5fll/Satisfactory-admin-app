@@ -29,3 +29,4 @@
 .command-step.failed>span{border-color:#704745;color:var(--red)}
 .command-step.failed code{color:var(--red)}
 button.update-run{margin-top:18px;width:100%;justify-content:flex-start;font-size:11px;border-color:#66563c;color:var(--orange)}
+.manifest-read{margin:2px 0 6px;width:100%;justify-content:flex-start;font-size:10px;color:var(--teal);border-style:dashed}

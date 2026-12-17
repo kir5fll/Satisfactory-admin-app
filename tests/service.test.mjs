@@ -4,7 +4,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { createService } from '../lib/service.mjs';
-import { UPDATE_STEPS } from '../lib/server.mjs';
+import { updateSteps } from '../lib/server.mjs';
 import { writeFixturePmtiles } from './pmtiles-fixture.mjs';
 
 async function service(options = {}) {
@@ -91,13 +91,15 @@ test('basemap discovery refuses an unreadable archive and keeps the map usable',
   } finally { await cleanup(); }
 });
 
-test('the update plan mirrors the documented command sequence', async () => {
-  const { instance, cleanup } = await service({ readSettings: async () => ({ host: 'srv.test' }) });
+// План обновления показывается тот же, что реально выполнится, и берёт каталог из настроек.
+test('the update plan mirrors the compose sequence of the configured directory', async () => {
+  const { instance, cleanup } = await service({ readSettings: async () => ({ host: 'srv.test', directory: '/opt/satisfactory' }) });
   try {
     const plan = await instance.invoke('updatePlan');
-    assert.deepEqual(plan.steps.map(step => step.command), UPDATE_STEPS);
+    assert.deepEqual(plan.steps.map(step => step.command), updateSteps({ directory: '/opt/satisfactory' }).map(step => step.command));
     assert.deepEqual(plan.steps.map(step => [step.status, step.output]), [['', ''], ['', ''], ['', '']]);
-    assert.equal(plan.blocked, false);
+    assert.deepEqual([plan.blocked, plan.directory], [false, '/opt/satisfactory']);
+    assert.ok(plan.steps.every(step => step.command.startsWith('cd /opt/satisfactory && sudo docker compose ')), 'every command runs from the compose directory');
   } finally { await cleanup(); }
   const preview = await service({ preview: true });
   try { assert.equal((await preview.instance.invoke('updatePlan')).blocked, true); } finally { await preview.cleanup(); }
