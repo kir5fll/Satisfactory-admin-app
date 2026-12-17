@@ -16,6 +16,7 @@ const mapInput = process.argv.includes('--map-input');
 const mapWheel = process.argv.includes('--map-wheel');
 const mapLayers = process.argv.includes('--map-layers');
 const serverClock = process.argv.includes('--server-clock');
+const serverPoll = process.argv.includes('--server-poll');
 const mapBasemap = process.argv.includes('--map-basemap');
 // Режим с настоящим архивом FICSIT Atlas: путь к скачанному .pmtiles передаётся аргументом, как ресурсы в packaged-save-smoke.
 const atlasArgument = process.argv.indexOf('--map-atlas');
@@ -40,8 +41,20 @@ const fakeStatus = () => ({
   serverTime: clockAnswer === 'ok' ? { epochMs: clockEpoch, zone: 'UTC' } : null,
   checkedAt: new Date(clockEpoch + (clockAnswer === 'ok' ? 900 : 0)).toISOString(),
 });
+// Автоопрос идёт по часам страницы: период минимальный (15 с), а первый SSH-ответ удерживается дольше интервала,
+// чтобы проверка увидела пропуск наложившегося цикла. Ответ ошибочный — сбой не должен превращаться в уведомление.
+let pollCalls = 0, pollInFlight = 0, pollMaxInFlight = 0, pollFail = true;
+let pollRelease;
+const pollHold = new Promise(resolve => { pollRelease = resolve; });
+const pollStatus = async () => {
+  pollCalls += 1; pollInFlight += 1; pollMaxInFlight = Math.max(pollInFlight, pollMaxInFlight);
+  if (pollCalls === 1) await pollHold; else await new Promise(resolve => setTimeout(resolve, 30));
+  pollInFlight -= 1;
+  if (pollFail) throw new Error('синтетический сбой SSH');
+  return fakeStatus();
+};
 const hash = buffer => crypto.createHash('sha256').update(buffer).digest('hex');
-const profileDirectory = path.join(output, mapAtlas ? 'map-atlas-profile' : mapBasemap ? 'map-basemap-profile' : mapLayers ? 'map-layers-profile' : serverClock ? 'server-clock-profile' : mapSelection ? 'map-selection-profile' : mapPan ? 'map-pan-profile' : mapInput ? 'map-input-profile' : mapWheel ? 'map-wheel-profile' : mapFixture ? 'map-fixture-profile' : 'desktop-profile');
+const profileDirectory = path.join(output, mapAtlas ? 'map-atlas-profile' : mapBasemap ? 'map-basemap-profile' : mapLayers ? 'map-layers-profile' : serverPoll ? 'server-poll-profile' : serverClock ? 'server-clock-profile' : mapSelection ? 'map-selection-profile' : mapPan ? 'map-pan-profile' : mapInput ? 'map-input-profile' : mapWheel ? 'map-wheel-profile' : mapFixture ? 'map-fixture-profile' : 'desktop-profile');
 await fs.mkdir(profileDirectory, { recursive: true });
 app.setPath('userData', profileDirectory);
 // Окно теста перекрывается другими, а скрытое окно Chromium перестаёт выдавать кадры — пиксельные проверки повисают на устаревшем рисунке.
@@ -56,8 +69,8 @@ await fs.writeFile(path.join(output, 'runtime-ready.json'), JSON.stringify({ rea
 let window;
 // Тайлы подложки идут бинарным ответом IPC, поэтому ветка поднимает сервис как десктоп: настройки и диалоги подставлены, SSH не вызывается.
 const service = createService({
-  root, preview: !(mapBasemap || mapAtlas), outputDirectory: output,
-  readSettings: async () => mapBasemap || mapAtlas ? { host: 'basemap.test', readOnly: true } : serverClock ? { host: 'clock.test', readOnly: true } : null, storeSettings: async () => {},
+  root, preview: !(mapBasemap || mapAtlas || serverPoll), outputDirectory: output,
+  readSettings: async () => mapBasemap || mapAtlas ? { host: 'basemap.test', readOnly: true } : serverPoll ? { host: 'poll.test', pollEnabled: true, pollSeconds: 15, readOnly: true } : serverClock ? { host: 'clock.test', readOnly: true } : null, storeSettings: async () => {},
   chooseOpen: async () => original, chooseExport: async name => path.join(output, name),
   chooseBasemap: async () => mapAtlas ? atlasArchive : basemapArchive, readBasemap: async () => storedBasemap, storeBasemap: async file => { storedBasemap = file; },
   openBasemapSite: () => { basemapSiteOpened += 1; },
@@ -65,7 +78,8 @@ const service = createService({
 ipcMain.handle('control:invoke', async (event, method, args) => {
   if (event.sender !== window.webContents || event.senderFrame !== window.webContents.mainFrame) throw new Error('Invalid IPC source');
   if (serverClock && method === 'status') return fakeStatus();
-  if (serverClock && method === 'game') return { serverGameState: { numConnectedPlayers: 2, playerLimit: 4, averageTickRate: 60.1, isGamePaused: false } };
+  if (serverPoll && method === 'status') return pollStatus();
+  if ((serverClock || serverPoll) && method === 'game') return { serverGameState: { numConnectedPlayers: 2, playerLimit: 4, averageTickRate: 60.1, isGamePaused: false } };
   const result = await service.invoke(method, args);
   if (mapSelection && method === 'loadSample') {
     if (selectionPhase.startsWith('overlap')) {
@@ -427,6 +441,58 @@ try {
     assert.deepEqual(errors, []);
     console.log(JSON.stringify(report));
     await fs.writeFile(path.join(output, 'server-clock.json'), JSON.stringify(report, null, 2));
+    window.destroy(); app.exit(0); return;
+  }
+  if (serverPoll) {
+    const report = {}; partial = report;
+    const auto = () => evaluate(`(()=>{const block=[...document.querySelectorAll('.last-check')].find(item=>item.querySelector('span')?.textContent==='Автоопрос');return block?{state:block.querySelector('strong')?.textContent??null,note:block.querySelector('small')?.textContent??null}:null})()`);
+    await wait("()=>!document.querySelector('.busy-bar')", 'the boot work finished');
+    report.bootToast = await evaluate("(()=>document.querySelector('.toast')?.textContent??null)()");
+    report.boot = await auto();
+    assert.deepEqual([report.boot.state, report.boot.note], ['каждые 15 с', 'первый запрос через 15 с'], 'the strip must announce the configured period before the first cycle');
+    assert.equal(pollCalls, 0, 'nothing may be requested before the interval fires');
+    // Держим первый ответ дольше интервала: тик на 30-й секунде обязан пропуститься, а не поставить запрос в очередь.
+    await new Promise(resolve => setTimeout(resolve, 17000));
+    report.inFlight = { calls: pollCalls, active: pollInFlight };
+    assert.equal(report.inFlight.active, 1, 'the first automatic request should still be running');
+    await new Promise(resolve => setTimeout(resolve, 14000));
+    pollRelease();
+    await wait("()=>[...document.querySelectorAll('.last-check strong')].some(node=>node.textContent==='сбой связи')", 'the failed cycle reached the strip');
+    report.afterFailure = await auto();
+    report.journal = await evaluate(`(()=>[...document.querySelectorAll('.log-list span')].map(node=>node.textContent).filter(text=>text.startsWith('Автоопрос')))()`);
+    assert.equal(pollCalls, 1, `the tick during the in-flight request must be skipped, calls=${pollCalls}`);
+    assert.equal(pollMaxInFlight, 1, 'two automatic polls ran at the same time');
+    assert.match(report.afterFailure.note, /синтетический сбой SSH/, 'the strip must say what failed');
+    assert.equal(await evaluate("(()=>document.querySelector('.toast')?.textContent??null)()"), report.bootToast, 'an automatic failure must not replace the notification');
+    assert.equal(await evaluate("(()=>!!document.querySelector('.toast.error'))()"), false, 'an automatic failure must not raise an error notification');
+    assert.equal(await evaluate("(()=>!!document.querySelector('.busy-bar'))()"), false, 'the automatic poll must not occupy the manual busy bar');
+    assert.ok(report.journal.some(text => text.includes('синтетический сбой SSH')), `the failure must reach the journal: ${JSON.stringify(report.journal)}`);
+    // Ручная кнопка работает рядом с автоопросом и приносит данные, которых не было после сбоя.
+    pollFail = false;
+    await click('.heading-actions button.primary');
+    await wait("()=>document.querySelectorAll('.last-check').length===3", 'the manual poll added the server clock');
+    report.gameAfterManual = await evaluate(`(()=>[...document.querySelectorAll('.metric-value')].map(node=>node.textContent))()`);
+    assert.ok(report.gameAfterManual.includes('2 / 4'), `the game metric must refresh: ${JSON.stringify(report.gameAfterManual)}`);
+    await screenshot('server-poll.png');
+    await click('nav [aria-label="Подключение"]');
+    await wait("()=>!!document.querySelector('.poll-seconds')");
+    report.fields = await evaluate(`(()=>({poll:document.querySelector('[aria-label="Опрашивать сервер автоматически"]')?.checked,seconds:document.querySelector('[aria-label="Период автоопроса в секундах"]')?.value,unit:document.querySelector('[aria-label="Период автоопроса в секундах"]')?.getAttribute('min')+'/'+document.querySelector('[aria-label="Период автоопроса в секундах"]')?.getAttribute('max')}))()`);
+    assert.deepEqual(report.fields, { poll: true, seconds: '15', unit: '15/3600' });
+    await screenshot('server-poll-settings.png');
+    // Поле с min/max не пропускает короткое значение через форму, поэтому граница проверяется прямым вызовом сервиса.
+    await assert.rejects(service.invoke('saveSettings', { profile: { pollSeconds: 5 } }), /Период опроса — целое число от 15 до 3600/, 'the desktop service must refuse a period below the SSH budget');
+    assert.equal((await service.invoke('getSettings')).pollSeconds, 15, 'a rejected save must not change the stored period');
+    await change('[aria-label="Период автоопроса в секундах"]', 20);
+    await click('.settings-form .primary');
+    await wait("()=>document.querySelector('.toast')?.textContent.includes('Подключение сохранено')", 'the new period was accepted');
+    await click('nav [aria-label="Пульт сервера"]');
+    await wait("()=>[...document.querySelectorAll('.last-check strong')].some(node=>node.textContent==='каждые 20 с')", 'the interval restarted with the new period');
+    report.restart = await auto();
+    assert.equal(report.restart.note, 'первый запрос через 20 с', 'restarting the interval clears the previous cycle result');
+    report.callsAtExit = pollCalls;
+    assert.deepEqual(errors, []);
+    console.log(JSON.stringify(report));
+    await fs.writeFile(path.join(output, 'server-poll.json'), JSON.stringify(report, null, 2));
     window.destroy(); app.exit(0); return;
   }
   if (mapLayers) {
