@@ -565,6 +565,20 @@ try {
     report.locked = await evaluate("(()=>({text:document.querySelector('.update-run').textContent,disabled:document.querySelector('.update-run').disabled}))()");
     assert.deepEqual(report.locked, { text: 'Обновление заблокировано режимом только чтения', disabled: true }, 'read-only mode must keep the update button unavailable');
     await screenshot('server-update-locked.png');
+    // Переключатель в шапке меняет режим без формы: в сервис уходит одно поле readOnly, остальной профиль остаётся сохранённым.
+    report.switchBefore = await evaluate("(()=>{const badge=document.querySelector('.safe-badge');return {checked:badge.getAttribute('aria-checked'),text:badge.textContent,disabled:badge.disabled}})()");
+    assert.deepEqual(report.switchBefore, { checked: 'false', text: 'Только чтение сервера', disabled: false }, 'the header switch must show the read-only state');
+    await click('.safe-badge');
+    await wait("()=>document.querySelector('.toast')?.textContent.includes('Запись на сервере разрешена')", 'the switch unlocked server writes');
+    report.switchAfter = await evaluate("(()=>{const badge=document.querySelector('.safe-badge');return {checked:badge.getAttribute('aria-checked'),text:badge.textContent,unlocked:badge.classList.contains('unlocked'),checkbox:document.querySelector('[aria-label=\"Только чтение сервера\"]')?.checked}})()");
+    assert.deepEqual(report.switchAfter, { checked: 'true', text: 'Сервер: запись разрешена', unlocked: true, checkbox: false }, 'the switch, the badge and the settings checkbox must agree');
+    await wait("()=>document.querySelector('.update-run').disabled===false", 'the update button unlocked with the switch');
+    await screenshot('server-update-switch.png');
+    // Обратный ход тоже работает: блокировка видна и на кнопке, и в форме.
+    await click('.safe-badge');
+    await wait("()=>document.querySelector('.toast')?.textContent.includes('Только чтение включено')", 'the switch locked server writes again');
+    report.switchBack = await evaluate("(()=>({disabled:document.querySelector('.update-run').disabled,checkbox:document.querySelector('[aria-label=\"Только чтение сервера\"]')?.checked}))()");
+    assert.deepEqual(report.switchBack, { disabled: true, checkbox: true }, 'locking from the header must reach the button and the form');
     await click('[aria-label="Только чтение сервера"]');
     await click('.settings-form .primary');
     await wait("()=>document.querySelector('.toast')?.textContent.includes('Подключение сохранено')", 'the settings were saved');

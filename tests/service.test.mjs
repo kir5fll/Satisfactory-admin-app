@@ -106,6 +106,20 @@ test('the update plan mirrors the compose sequence of the configured directory',
 });
 
 // Право менять сервер — настройка пользователя: режим разработки его не переопределяет.
+test('a partial save from the header switch flips only the write mode', async () => {
+  const { instance, stored, cleanup } = await service({ readSettings: async () => ({ host: 'srv.test', directory: '/srv/satisfactory', container: 'spb-server', pollEnabled: true, pollSeconds: 45 }) });
+  try {
+    await assert.rejects(instance.invoke('updateServer', { confirmation: 'CONFIRM' }), /только чтения/, 'a fresh profile stays read-only');
+    const unlocked = await instance.invoke('saveSettings', { profile: { readOnly: false } });
+    assert.deepEqual([unlocked.host, unlocked.directory, unlocked.container, unlocked.pollEnabled, unlocked.pollSeconds], ['srv.test', '/srv/satisfactory', 'spb-server', true, 45], 'flipping the write mode must not rewrite the other fields');
+    assert.equal(stored.at(-1).readOnly, false, 'the switch must reach the stored profile');
+    await assert.rejects(instance.invoke('updateServer', { confirmation: 'как-нибудь' }), /подтверждения/, 'the refusal must move from the mode to the confirmation');
+    const locked = await instance.invoke('saveSettings', { profile: { readOnly: true } });
+    assert.equal(locked.readOnly, true);
+    await assert.rejects(instance.invoke('updateServer', { confirmation: 'CONFIRM' }), /только чтения/, 'locking from the header blocks server writes again');
+  } finally { await cleanup(); }
+});
+
 test('the desktop service keeps the saved write mode and only the preview blocks mutations', async () => {
   const desktop = await service({ readSettings: async () => ({ host: 'srv.test', readOnly: false }) });
   try {
