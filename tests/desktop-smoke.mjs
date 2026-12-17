@@ -5,6 +5,7 @@ import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import { createService } from '../lib/service.mjs';
 import { fixtureColor, viewport, writeFixturePmtiles } from './pmtiles-fixture.mjs';
+import { filterPoints } from '../src/map-filters.js';
 
 const root = path.resolve('.');
 const output = path.join(root, 'test-output');
@@ -13,6 +14,7 @@ const mapSelection = process.argv.includes('--map-selection');
 const mapPan = process.argv.includes('--map-pan');
 const mapInput = process.argv.includes('--map-input');
 const mapWheel = process.argv.includes('--map-wheel');
+const mapLayers = process.argv.includes('--map-layers');
 const mapBasemap = process.argv.includes('--map-basemap');
 // Режим с настоящим архивом FICSIT Atlas: путь к скачанному .pmtiles передаётся аргументом, как ресурсы в packaged-save-smoke.
 const atlasArgument = process.argv.indexOf('--map-atlas');
@@ -22,8 +24,13 @@ let selectionPhase = 'overlap', selectionMarkers = [], partial = null;
 const original = path.join(root, 'saved-games-origin/ShowYourKungfu_131226-010429.sav');
 const basemapArchive = path.join(output, 'basemap-viewport.pmtiles');
 let basemapSiteOpened = 0, storedBasemap = '';
+let layersObjects = null, layersSynthetic = false;
+// Четыре разнесённых маркера: классы переключаются по одному, поэтому каждый должен влиять только на свою клетку.
+const layerClasses = ['wall', 'roof', 'floor'];
+const layerPatterns = [/Build_Wall_8x4_01/, /Build_Roof_/, /Build_Foundation_8x2_01/, /Build_ConstructorMk1/];
+const layerSpots = [[-12000, -12000], [-12000, 12000], [12000, -12000], [12000, 12000]];
 const hash = buffer => crypto.createHash('sha256').update(buffer).digest('hex');
-const profileDirectory = path.join(output, mapAtlas ? 'map-atlas-profile' : mapBasemap ? 'map-basemap-profile' : mapSelection ? 'map-selection-profile' : mapPan ? 'map-pan-profile' : mapInput ? 'map-input-profile' : mapWheel ? 'map-wheel-profile' : mapFixture ? 'map-fixture-profile' : 'desktop-profile');
+const profileDirectory = path.join(output, mapAtlas ? 'map-atlas-profile' : mapBasemap ? 'map-basemap-profile' : mapLayers ? 'map-layers-profile' : mapSelection ? 'map-selection-profile' : mapPan ? 'map-pan-profile' : mapInput ? 'map-input-profile' : mapWheel ? 'map-wheel-profile' : mapFixture ? 'map-fixture-profile' : 'desktop-profile');
 await fs.mkdir(profileDirectory, { recursive: true });
 app.setPath('userData', profileDirectory);
 // Окно теста перекрывается другими, а скрытое окно Chromium перестаёт выдавать кадры — пиксельные проверки повисают на устаревшем рисунке.
@@ -60,6 +67,16 @@ ipcMain.handle('control:invoke', async (event, method, args) => {
       assert.ok(selectionMarkers[0]);
     }
     return { ...result, mapObjects: selectionMarkers, power: { ...result.power, edges: [] } };
+  }
+  if (mapLayers && method === 'loadSample') {
+    if (layersSynthetic) {
+      const found = layerPatterns.map(pattern => result.mapObjects.find(item => pattern.test(item.typePath) && item.position));
+      assert.equal(found.filter(Boolean).length, layerPatterns.length, 'the sample save must contain a wall, a roof, a foundation and a machine');
+      layersObjects = found.map((item, index) => ({ ...item, position: { ...item.position, x: layerSpots[index][0], y: layerSpots[index][1] } }));
+    } else {
+      layersObjects = result.mapObjects.filter(item => item.position);
+    }
+    return { ...result, mapObjects: layersObjects, power: { ...result.power, edges: [] } };
   }
   if (mapBasemap && method === 'loadSample') {
     // Пустой слой даёт детерминированный вид: границы карты становятся квадратом 100 000 см вокруг нуля.
@@ -370,6 +387,78 @@ try {
     report.performance = await evaluate(`(async()=>{const invoke=window.desktop.invoke,mark=async(label,action)=>{const t0=performance.now();await action();return [label,Math.round(performance.now()-t0)];};const out=[];await invoke('listObjects',{search:'Build',page:0});out.push(await mark('listObjects first',()=>invoke('listObjects',{search:'Build',page:0})));out.push(await mark('listObjects warm',async()=>{for(let i=0;i<5;i+=1)await invoke('listObjects',{search:'Build',page:0});}));out[1][1]=Math.round(out[1][1]/5);out.push(await mark('getObject',()=>invoke('getObject',{id:document.querySelector('.map-object-fallback .object-row')?.dataset.objectId})));const target=await invoke('getObject',{id:document.querySelector('.map-object-fallback .object-row')?.dataset.objectId});const redraw=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>setTimeout(resolve,30))));let editReplyMs=null,editFrameMs=null;if(target?.position){const shift=async delta=>{const t=performance.now();const reply=await invoke('editObject',{id:target.id,position:{x:target.position.x+delta,y:target.position.y,z:target.position.z}});const kb=Math.round(JSON.stringify(reply).length/1024);return [Math.round(performance.now()-t),kb];};const applied=await shift(1000);out.push(['editObject ms/kb',applied[0]+' / '+applied[1]]);const t3=performance.now();await redraw();editFrameMs=Math.round(performance.now()-t3);await shift(-1000);const t4=performance.now();await redraw();out.push(['edit repaint ms',Math.round(performance.now()-t4)]);}const canvas=document.querySelector('.world-map.large canvas');const frames=[];document.querySelector('[aria-label="Увеличить карту"]').click();const t0=performance.now();await redraw();frames.push(Math.round(performance.now()-t0));document.querySelector('[aria-label="Уменьшить карту"]').click();const t1=performance.now();await redraw();frames.push(Math.round(performance.now()-t1));const direct=[];for(let round=0;round<3;round+=1){const t2=performance.now();document.querySelector('[aria-label=\"Перемещать карту мышью\"]').click();await redraw();direct.push(Math.round(performance.now()-t2));}return {calls:out,editFrameMs,mapFrameMs:frames,paintFrameMs:direct};})()`);
     console.log(JSON.stringify(report));
     await screenshot('map-input.png');
+    window.destroy(); app.exit(0); return;
+  }
+  if (mapLayers) {
+    const report = {}; partial = report;
+    const settle = () => evaluate('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(resolve, 150))))');
+    const caption = () => evaluate(`(()=>{const text=document.querySelector('.map-count').textContent;return {shown:+text.match(/[\\d\\s\\u00a0\\u202f]+/)[0].replace(/\\D/g,''),text};})()`);
+    const label = key => `Скрыть ${key === 'wall' ? 'стены' : key === 'roof' ? 'крыши' : 'пол'}`;
+    // Считаем непустые пиксели вокруг каждого маркера: у фильтра нет права трогать чужой символ.
+    // Строим только бирюзовые (зелёный канал не холоднее синего): сетка вида #36515c остаётся за кадром, и её линии не мешают сравнению.
+    // Центр маркера проверяется поточечно: он нечувствителен к сдвигу вёрстки на пиксель, который меняет число пикселей по краям символа.
+    const boxes = () => evaluate(`(()=>{const canvas=document.querySelector('.world-map.large canvas'),rect=canvas.getBoundingClientRect(),view=canvas.dataset.view.split(' ').map(Number),scale=Math.min(rect.width/view[2],rect.height/view[3]),ox=(rect.width-view[2]*scale)/2,oy=(rect.height-view[3]*scale)/2,ratio=canvas.width/rect.width,data=canvas.getContext('2d').getImageData(0,0,canvas.width,canvas.height).data;const teal=(px,py)=>{const i=(py*canvas.width+px)*4;return data[i+3]>0&&data[i+1]>=data[i+2];};return ${JSON.stringify(layerSpots)}.map(([wx,wy])=>{const cx=Math.round(((wx-view[0])*scale+ox)*ratio),cy=Math.round(((wy-view[1])*scale+oy)*ratio);let painted=0;for(let dy=-16;dy<=16;dy+=1)for(let dx=-16;dx<=16;dx+=1){const px=cx+dx,py=cy+dy;if(px<0||py<0||px>=canvas.width||py>=canvas.height)continue;if(teal(px,py))painted++;}return {cx,cy,painted,centre:teal(cx,cy)};});})()`);
+    await click('nav [aria-label="Редактор карты"]');
+    await wait("()=>!!document.querySelector('.world-map.large canvas')?.dataset.view && !!document.querySelector('.map-count')", 'map editor opened');
+    report.real = { total: layersObjects.length, all: await caption(), toggles: [] };
+    assert.equal(report.real.all.shown, layersObjects.length, 'the caption must count the same objects the map draws');
+    const hidden = { wall: false, roof: false, floor: false };
+    for (const key of ['wall', 'roof', 'floor']) {
+      hidden[key] = true;
+      await click(`.map-layers [aria-label="${label(key)}"]`);
+      await settle();
+      const state = await caption();
+      report.real.toggles.push({ key, ...state, expected: filterPoints(layersObjects, hidden).length });
+      assert.equal(state.shown, report.real.toggles.at(-1).expected, `hiding ${key} must leave ${report.real.toggles.at(-1).expected} objects, caption says ${state.shown}`);
+    }
+    layersSynthetic = true;
+    await new Promise(resolve => { window.webContents.once('did-finish-load', resolve); window.webContents.reload(); });
+    await wait("()=>document.querySelector('.save-caption strong')?.textContent==='ShowYourKungfu'", 'the app reloaded with four markers');
+    await click('nav [aria-label="Редактор карты"]');
+    await wait("()=>!!document.querySelector('.world-map.large canvas')?.dataset.view", 'the isolated markers opened');
+    await settle();
+    report.synthetic = await evaluate(`(()=>({caption:document.querySelector('.map-count')?.textContent??null,tabs:[...document.querySelectorAll('nav button')].map(button=>button.textContent+(button.className.includes('active')?'*':'')),toast:document.querySelector('.toast')?.textContent??null}))()`);
+    assert.match(report.synthetic.caption, /^4 /, 'the isolated markers must reach the map');
+    // Кадр попадает на экран позже, чем меняется DOM: сравниваем только состояния, снятые после прокрутки кадров.
+    const settledBoxes = async () => { await settle(); return boxes(); };
+    // Сдвиг вёрстки на пиксель меняет число пикселей по краю символа, но не его состояние: сравниваем с допуском.
+    const layerDrift = 20;
+    const unchanged = (cells, base) => cells.every((cell, i) => cell.centre === base[i].centre && Math.abs(cell.painted - base[i].painted) <= layerDrift);
+    await new Promise(resolve => setTimeout(resolve, 1200));
+    report.counts = await settledBoxes();
+    assert.ok(unchanged(await settledBoxes(), report.counts), 'the untouched canvas changed between two settled frames');
+    const quiet = [];
+    report.quiet = quiet;
+    assert.ok(report.counts.every(cell => cell.centre && cell.painted > 20), `isolated markers painted almost nothing: ${JSON.stringify(report.counts)}`);
+    for (let index = 0; index < layerClasses.length; index += 1) {
+      await click(`.map-layers [aria-label="${label(layerClasses[index])}"]`);
+      const after = await settledBoxes(), state = await caption();
+      quiet.push({ key: layerClasses[index], shown: state.shown, expected: filterPoints(layersObjects, { [layerClasses[index]]: true }).length, markerBefore: report.counts[index].painted, markerAfter: after[index].painted, neighbours: after.map((cell, i) => i === index ? null : cell.painted - report.counts[i].painted) });
+      assert.equal(quiet.at(-1).shown, quiet.at(-1).expected, `the caption disagrees with the filter for ${layerClasses[index]}`);
+      assert.equal(after[index].centre, false, `hiding ${layerClasses[index]} left its marker centre painted`);
+      assert.ok(after[index].painted < report.counts[index].painted - 10, `hiding ${layerClasses[index]} barely changed its marker: ${JSON.stringify([report.counts[index], after[index]])}`);
+      for (let other = 0; other < after.length; other += 1) {
+        if (other === index) continue;
+        assert.equal(after[other].centre, true, `hiding ${layerClasses[index]} erased marker ${other}`);
+        assert.ok(Math.abs(after[other].painted - report.counts[other].painted) <= layerDrift, `hiding ${layerClasses[index]} moved marker ${other} by ${after[other].painted - report.counts[other].painted} pixels`);
+      }
+      await click(`.map-layers [aria-label="${label(layerClasses[index])}"]`);
+      const back = await settledBoxes();
+      assert.ok(unchanged(back, report.counts), `returning ${layerClasses[index]} did not restore the frame: ${JSON.stringify(back)}`);
+    }
+    await click('.map-layers [aria-label="Скрыть стены"]');
+    await click('.map-layers [aria-label="Скрыть крыши"]');
+    await click('.map-layers [aria-label="Скрыть пол"]');
+    const empty = await caption();
+    report.allHidden = { shown: empty.shown, cells: await settledBoxes() };
+    assert.equal(report.allHidden.shown, 1, 'only the machine must survive all three toggles');
+    assert.ok(report.allHidden.cells.slice(0, 3).every(cell => !cell.centre && cell.painted === 0), `a hidden class is still visible: ${JSON.stringify(report.allHidden.cells)}`);
+    assert.ok(report.allHidden.cells[3].painted > report.counts[3].painted - layerDrift, 'the machine disappeared with the layers hidden');
+    await screenshot('map-layers.png');
+    assert.deepEqual(errors, []);
+    report.quiet = quiet;
+    console.log(JSON.stringify(report));
+    await fs.writeFile(path.join(output, 'layers-result.json'), JSON.stringify(report, null, 2));
     window.destroy(); app.exit(0); return;
   }
   if (mapAtlas) {

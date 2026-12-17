@@ -2,11 +2,13 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Activity, ArrowDownToLine, ArrowUpRight, Box, Check, ChevronRight, CircuitBoard, Cpu, Crosshair, FileArchive, FolderOpen, Gauge, HardDrive, Layers, LockKeyhole, Map as MapIcon, Minus, Move, Network, Plus, RefreshCw, Search, Server, Settings, ShieldCheck, Terminal, Users, X, Zap } from 'lucide-react';
 import { invoke } from './bridge.js';
 import { createAtlasLayer } from './atlas-layer.js';
+import { filterPoints } from './map-filters.js';
 
 const tabs = [{ id: 'overview', label: 'Пульт сервера', icon: Gauge }, { id: 'saves', label: 'Сохранения', icon: FileArchive }, { id: 'map', label: 'Редактор карты', icon: MapIcon }, { id: 'power', label: 'Энергосеть', icon: Zap }, { id: 'settings', label: 'Подключение', icon: Settings }];
 const fmt = n => Number.isFinite(n) ? new Intl.NumberFormat('ru-RU', { maximumFractionDigits: 1 }).format(n) : '—';
 const bytes = n => Number.isFinite(n) ? `${fmt(n / 1024 ** 3)} ГБ` : '—';
 const short = name => name?.split('.').at(-1)?.replace(/^Build_/, '').replace(/_C$/, '') || 'Объект';
+const objectsWord = n => n % 10 === 1 && n % 100 !== 11 ? 'объект' : n % 10 >= 2 && n % 10 <= 4 && (n % 100 < 10 || n % 100 >= 20) ? 'объекта' : 'объектов';
 const time = value => value ? new Date(value).toLocaleTimeString('ru-RU') : 'не запрашивалось';
 const isMapStructure = point => /Foundation|Ramp|Wall|Pillar|Beam|Fence|Roof|Conveyor|Pipeline|RailroadTrack/.test(point.typePath);
 const THIN_STRUCTURES = /Wall|Beam|Fence|Conveyor|Pipeline|RailroadTrack/;
@@ -223,8 +225,10 @@ function WorldMap({ objects = [], edges = [], selected, onSelect, large = false,
   const [pan, setPan] = useState([0, 0]);
   const [panning, setPanning] = useState(false);
   const [filter, setFilter] = useState('all');
+  const [hidden, setHidden] = useState({ wall: false, roof: false, floor: false });
   const [basemapProgress, setBasemapProgress] = useState(0);
   const points = useMemo(() => objects.filter(o => o.position && (filter === 'all' || (filter === 'power' ? o.category === 'power' : o.category !== 'power'))), [objects, filter]);
+  const shown = useMemo(() => filterPoints(points, hidden), [points, hidden]);
   const bounds = useMemo(() => {
     let low = Infinity, high = -Infinity, left = Infinity, right = -Infinity;
     for (const point of points) { const position = point.position; if (!position) continue; if (position.x < low) low = position.x; if (position.x > high) high = position.x; if (position.y < left) left = position.y; if (position.y > right) right = position.y; }
@@ -235,11 +239,12 @@ function WorldMap({ objects = [], edges = [], selected, onSelect, large = false,
   const view = `${bounds.x + bounds.w * (1 - 1 / zoom) / 2 + pan[0]} ${bounds.y + bounds.h * (1 - 1 / zoom) / 2 + pan[1]} ${bounds.w / zoom} ${bounds.h / zoom}`;
   const layer = large && basemapOn && basemap?.grid ? basemap : null;
   return <div className={`world-map ${large ? 'large' : ''} ${panning ? 'panning' : ''}`}>
-    <div className="map-caption"><span><span className="live-dot orange" />КООРДИНАТЫ СОХРАНЕНИЯ</span><span>{fmt(points.length)} объектов</span></div>
-    <MapCanvas points={points} objects={objects} edges={filter === 'buildings' ? EMPTY_EDGES : edges} selected={selected} onSelect={onSelect} view={view} panning={panning} onPan={(dx, dy) => setPan(([x, y]) => [x + dx, y + dy])} bounds={bounds} zoom={zoom} setZoom={setZoom} setPan={setPan} wheel={large} basemap={layer} onBasemapProgress={setBasemapProgress} />
+    <div className="map-caption"><span><span className="live-dot orange" />КООРДИНАТЫ СОХРАНЕНИЯ</span><span className="map-count">{fmt(shown.length)} {objectsWord(shown.length)}{shown.length !== points.length && ` · скрыто ${fmt(points.length - shown.length)}`}</span></div>
+    <MapCanvas points={shown} objects={objects} edges={filter === 'buildings' ? EMPTY_EDGES : edges} selected={selected} onSelect={onSelect} view={view} panning={panning} onPan={(dx, dy) => setPan(([x, y]) => [x + dx, y + dy])} bounds={bounds} zoom={zoom} setZoom={setZoom} setPan={setPan} wheel={large} basemap={layer} onBasemapProgress={setBasemapProgress} />
     {!points.length && <div className="map-empty">Откройте сохранение, чтобы увидеть постройки</div>}
     <div className="map-bottom"><div className="map-legend"><span><i />Постройки</span><span><i className="power" />Электрооборудование</span></div>{large && basemapOn && basemap?.grid && basemapProgress < 100 && <span className="basemap-progress">Рельеф {basemapProgress}%</span>}<span>{panning ? 'Перемещение · удерживайте левую кнопку мыши' : large ? 'Колесо — зум · Ctrl/Shift + колесо — сдвиг' : 'Условные обозначения · вид сверху'}</span></div>
     <div className="map-tools"><button aria-label="Увеличить карту" onClick={() => setZoom(z => Math.min(30, z * 1.5))}><Plus size={17} /></button><button aria-label="Уменьшить карту" onClick={() => setZoom(z => Math.max(.5, z / 1.5))}><Minus size={17} /></button><button aria-label="Показать всю карту" onClick={() => { setZoom(1); setPan([0, 0]); }}><Move size={16} /></button><button aria-label="Перемещать карту мышью" title="Перемещать карту левой кнопкой мыши" aria-pressed={panning} onClick={() => setPanning(value => !value)}><Crosshair size={16} /></button>{large && basemap?.available && <button aria-label="Подложка FICSIT Atlas" title="Рельеф из архива PMTiles под схемой построек" aria-pressed={basemapOn} disabled={!basemap.grid} onClick={onToggleBasemap}><Layers size={16} /></button>}</div>
+    {large && <div className="map-layers"><span>Скрыть</span>{[['wall', 'Стены'], ['roof', 'Крыши'], ['floor', 'Пол']].map(([key, label]) => <label key={key}><input type="checkbox" aria-label={`Скрыть ${label.toLowerCase()}`} checked={hidden[key]} onChange={e => setHidden(value => ({ ...value, [key]: e.target.checked }))} />{label}</label>)}</div>}
     {large && <label className="map-filter">Слой<select aria-label="Слой карты" value={filter} onChange={e => { setFilter(e.target.value); setPan([0, 0]); }}><option value="all">Все постройки</option><option value="power">Электрооборудование</option><option value="buildings">Остальные постройки</option></select></label>}
   </div>;
 }
