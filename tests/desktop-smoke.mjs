@@ -4,6 +4,7 @@ import path from 'node:path';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import { createService } from '../lib/service.mjs';
+import { UPDATE_STEPS } from '../lib/server.mjs';
 import { fixtureColor, viewport, writeFixturePmtiles } from './pmtiles-fixture.mjs';
 import { filterLevels, filterPoints, heightBands, NO_LEVEL } from '../src/map-filters.js';
 
@@ -18,6 +19,7 @@ const mapLayers = process.argv.includes('--map-layers');
 const mapLevels = process.argv.includes('--map-levels');
 const serverClock = process.argv.includes('--server-clock');
 const serverPoll = process.argv.includes('--server-poll');
+const serverUpdate = process.argv.includes('--server-update');
 const mapBasemap = process.argv.includes('--map-basemap');
 // Режим с настоящим архивом FICSIT Atlas: путь к скачанному .pmtiles передаётся аргументом, как ресурсы в packaged-save-smoke.
 const atlasArgument = process.argv.indexOf('--map-atlas');
@@ -27,6 +29,9 @@ let selectionPhase = 'overlap', selectionMarkers = [], partial = null;
 const original = path.join(root, 'saved-games-origin/ShowYourKungfu_131226-010429.sav');
 const basemapArchive = path.join(output, 'basemap-viewport.pmtiles');
 let basemapSiteOpened = 0, storedBasemap = '', basemapDiscover = false, basemapDialogs = 0;
+// Обновление сервера подменяется на этой стороне: команды не отправляются, а прогресс приходит тем же каналом, что и в настоящем сервисе.
+let updateFailureAt = null;
+const updateEvents = [];
 let layersObjects = null, layersSynthetic = false;
 // Четыре разнесённых маркера: классы переключаются по одному, поэтому каждый должен влиять только на свою клетку.
 const layerClasses = ['wall', 'roof', 'floor'];
@@ -61,7 +66,7 @@ const pollStatus = async () => {
   return fakeStatus();
 };
 const hash = buffer => crypto.createHash('sha256').update(buffer).digest('hex');
-const profileDirectory = path.join(output, mapAtlas ? 'map-atlas-profile' : mapBasemap ? 'map-basemap-profile' : mapLayers ? 'map-layers-profile' : mapLevels ? 'map-levels-profile' : serverPoll ? 'server-poll-profile' : serverClock ? 'server-clock-profile' : mapSelection ? 'map-selection-profile' : mapPan ? 'map-pan-profile' : mapInput ? 'map-input-profile' : mapWheel ? 'map-wheel-profile' : mapFixture ? 'map-fixture-profile' : 'desktop-profile');
+const profileDirectory = path.join(output, mapAtlas ? 'map-atlas-profile' : mapBasemap ? 'map-basemap-profile' : serverUpdate ? 'server-update-profile' : mapLayers ? 'map-layers-profile' : mapLevels ? 'map-levels-profile' : serverPoll ? 'server-poll-profile' : serverClock ? 'server-clock-profile' : mapSelection ? 'map-selection-profile' : mapPan ? 'map-pan-profile' : mapInput ? 'map-input-profile' : mapWheel ? 'map-wheel-profile' : mapFixture ? 'map-fixture-profile' : 'desktop-profile');
 await fs.mkdir(profileDirectory, { recursive: true });
 app.setPath('userData', profileDirectory);
 // Окно теста перекрывается другими, а скрытое окно Chromium перестаёт выдавать кадры — пиксельные проверки повисают на устаревшем рисунке.
@@ -74,14 +79,28 @@ await fs.writeFile(path.join(output, 'runtime-start.json'), JSON.stringify({ ele
 app.whenReady().then(async () => {
 await fs.writeFile(path.join(output, 'runtime-ready.json'), JSON.stringify({ ready: app.isReady() }));
 let window;
+// Обновление подменяется здесь: SSH не вызывается, а прогресс приходит тем же каналом control:progress, что и в настоящем сервисе.
+async function emitUpdateSequence() {
+  for (const [index, command] of UPDATE_STEPS.entries()) {
+    const start = { step: index, command, status: 'running', output: '' };
+    updateEvents.push(start); window.webContents.send('control:progress', start);
+    await new Promise(resolve => setTimeout(resolve, 200));
+    const failed = updateFailureAt === index;
+    const done = { ...start, status: failed ? 'failed' : 'complete', output: failed ? 'sudo: a password is required' : 'Image is up to date' };
+    updateEvents.push(done); window.webContents.send('control:progress', done);
+    if (failed) throw new Error(`Обновление остановлено на шаге ${index + 1}: команда вернула ненулевой код выхода.`);
+  }
+  return { ok: true };
+}
 // Тайлы подложки идут бинарным ответом IPC, поэтому ветка поднимает сервис как десктоп: настройки и диалоги подставлены, SSH не вызывается.
 const buildService = () => createService({
-  root, preview: !(mapBasemap || mapAtlas || serverPoll), outputDirectory: output,
-  readSettings: async () => mapBasemap || mapAtlas ? { host: 'basemap.test', readOnly: true } : serverPoll ? { host: 'poll.test', pollEnabled: true, pollSeconds: 15, readOnly: true } : serverClock ? { host: 'clock.test', readOnly: true } : null, storeSettings: async () => {},
+  root, preview: !(mapBasemap || mapAtlas || serverPoll || serverUpdate), outputDirectory: output,
+  readSettings: async () => mapBasemap || mapAtlas ? { host: 'basemap.test', readOnly: true } : serverPoll ? { host: 'poll.test', pollEnabled: true, pollSeconds: 15, readOnly: true } : serverUpdate ? { host: 'update.test', readOnly: true } : serverClock ? { host: 'clock.test', readOnly: true } : null, storeSettings: async () => {},
   chooseOpen: async () => original, chooseExport: async name => path.join(output, name),
   chooseBasemap: async () => { basemapDialogs += 1; return mapAtlas ? atlasArchive : basemapArchive; }, readBasemap: async () => storedBasemap, storeBasemap: async file => { storedBasemap = file; },
   findBasemap: async () => basemapDiscover ? basemapArchive : '',
   openBasemapSite: () => { basemapSiteOpened += 1; },
+  notify: value => window?.webContents.send('control:progress', value),
 });
 let service = buildService();
 ipcMain.handle('control:invoke', async (event, method, args) => {
@@ -89,6 +108,7 @@ ipcMain.handle('control:invoke', async (event, method, args) => {
   if (serverClock && method === 'status') return fakeStatus();
   if (serverPoll && method === 'status') return pollStatus();
   if ((serverClock || serverPoll) && method === 'game') return { serverGameState: { numConnectedPlayers: 2, playerLimit: 4, averageTickRate: 60.1, isGamePaused: false } };
+  if (serverUpdate && method === 'updateServer') return emitUpdateSequence();
   const result = await service.invoke(method, args);
   if (mapSelection && method === 'loadSample') {
     if (selectionPhase.startsWith('overlap')) {
@@ -512,6 +532,66 @@ try {
     assert.deepEqual(errors, []);
     console.log(JSON.stringify(report));
     await fs.writeFile(path.join(output, 'server-poll.json'), JSON.stringify(report, null, 2));
+    window.destroy(); app.exit(0); return;
+  }
+  if (serverUpdate) {
+    const report = {}; partial = report;
+    // Статус шага читается из классов: именно они видны пользователю в момент, когда приходит событие прогресса.
+    const steps = () => evaluate(`(()=>[...document.querySelectorAll('.command-step')].map(row=>({command:row.querySelector('code').textContent,status:row.classList.contains('running')?'running':row.classList.contains('complete')?'complete':row.classList.contains('failed')?'failed':'',note:row.querySelector('small')?.textContent??''})))()`);
+    const modal = () => evaluate("(()=>({title:document.querySelector('#confirm-title')?.textContent??null,message:document.querySelector('.modal p')?.textContent??null,buttons:[...document.querySelectorAll('.modal button')].map(button=>button.textContent)}))()");
+    await wait("()=>!document.querySelector('.busy-bar')", 'the boot work finished');
+    await click('nav [aria-label="Подключение"]');
+    await wait("()=>!!document.querySelector('.update-run')", 'the update section opened');
+    report.plan = await steps();
+    assert.deepEqual(report.plan.map(step => step.command), UPDATE_STEPS, 'the settings section must show the exact documented sequence');
+    assert.deepEqual(report.plan.map(step => step.status), ['', '', ''], 'no step may look finished before the update starts');
+    report.locked = await evaluate("(()=>({text:document.querySelector('.update-run').textContent,disabled:document.querySelector('.update-run').disabled}))()");
+    assert.deepEqual(report.locked, { text: 'Обновление заблокировано режимом только чтения', disabled: true }, 'read-only mode must keep the update button unavailable');
+    await screenshot('server-update-locked.png');
+    await click('[aria-label="Только чтение сервера"]');
+    await click('.settings-form .primary');
+    await wait("()=>document.querySelector('.toast')?.textContent.includes('Подключение сохранено')", 'the settings were saved');
+    await wait("()=>document.querySelector('.update-run').disabled===false", 'the update button unlocked with the settings');
+    await click('.update-run');
+    await wait("()=>!!document.querySelector('.modal')", 'the confirmation opened');
+    report.confirm = await modal();
+    assert.equal(report.confirm.title, 'Обновить сервер?');
+    assert.match(report.confirm.message, /следующая не стартует, пока предыдущая не завершилась/);
+    await click('.modal .danger-button');
+    await wait("()=>!!document.querySelector('.command-step.running')", 'the first step started');
+    report.started = await steps();
+    assert.deepEqual(report.started.map(step => step.status), ['running', '', ''], 'the next step must not start while the previous one runs');
+    await wait("()=>document.querySelectorAll('.command-step.complete').length===3", 'every step reported completion');
+    report.done = await steps();
+    assert.deepEqual(report.done.map(step => step.status), ['complete', 'complete', 'complete'], 'the finished sequence must stay visible');
+    assert.deepEqual(updateEvents.map(event => `${event.step}:${event.status}`), [0, 1, 2].flatMap(step => [`${step}:running`, `${step}:complete`]), 'progress events must arrive strictly one step at a time');
+    assert.match(report.done[2].note, /Image is up to date/, 'the last step must show its own output');
+    await wait("()=>document.querySelector('.toast')?.textContent.includes('Сервер обновлён')", 'the success notification appeared');
+    await screenshot('server-update-done.png');
+    // Сбой на втором шаге: третий не запускается, а список очищается перед новой попыткой.
+    updateFailureAt = 1;
+    await click('.update-run');
+    await wait("()=>!!document.querySelector('.modal')", 'the second confirmation opened');
+    await click('.modal .danger-button');
+    await wait("()=>!!document.querySelector('.command-step.failed')", 'the failure reached the step list');
+    report.failed = await steps();
+    assert.deepEqual(report.failed.map(step => step.status), ['complete', 'failed', ''], 'a failed step must stop the sequence before the next command');
+    assert.match(report.failed[1].note, /sudo: a password is required/);
+    assert.equal(updateEvents.at(-1).step, 1, `no event may arrive after the failure: ${JSON.stringify(updateEvents.at(-1))}`);
+    report.failedToast = await evaluate("(()=>({error:!!document.querySelector('.toast.error'),text:document.querySelector('.toast')?.textContent??null}))()");
+    assert.equal(report.failedToast.error, true, 'the failure must be reported as an error');
+    assert.match(report.failedToast.text, /^Обновление остановлено на шаге 2/, `the toast must carry the service text, not the IPC wrapper: ${report.failedToast.text}`);
+    report.lockedAgain = await evaluate("(()=>document.querySelector('.update-run').disabled)()");
+    assert.equal(report.lockedAgain, false, 'a failed update must leave the controls usable');
+    await screenshot('server-update-failed.png');
+    await click('nav [aria-label="Пульт сервера"]');
+    await wait("()=>!!document.querySelector('.log-list')", 'the journal opened');
+    report.journalLines = await evaluate(`(()=>[...document.querySelectorAll('.log-list span')].map(node=>node.textContent).filter(text=>text.includes('docker')))()`);
+    assert.ok(report.journalLines.length >= 4, `every step transition must reach the journal: ${JSON.stringify(report.journalLines)}`);
+    assert.equal(await evaluate("(()=>document.querySelector('.update-operation').disabled)()"), false, 'the overview entry point unlocks with the same settings');
+    assert.deepEqual(errors, []);
+    console.log(JSON.stringify(report));
+    await fs.writeFile(path.join(output, 'server-update.json'), JSON.stringify(report, null, 2));
     window.destroy(); app.exit(0); return;
   }
   if (mapLayers) {

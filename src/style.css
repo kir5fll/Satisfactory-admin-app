@@ -21,3 +21,11 @@
 .map-divider{width:1px;height:18px;background:var(--line);flex-shrink:0}
 @media(max-width:600px){.map-levels{max-height:110px}}
 .last-check small{display:block;color:#7d949f;font-size:9px;letter-spacing:.2px;margin-top:6px;line-height:1.5}
+
+.command-step>div{min-width:0}
+.command-step small{display:block;font-size:9px;color:var(--muted);margin-top:5px;overflow-wrap:anywhere;line-height:1.5}
+.command-step.running>span{border-color:var(--orange);color:var(--orange)}
+.command-step.complete>span{border-color:#4d6b57;color:#97c5a4}
+.command-step.failed>span{border-color:#704745;color:var(--red)}
+.command-step.failed code{color:var(--red)}
+button.update-run{margin-top:18px;width:100%;justify-content:flex-start;font-size:11px;border-color:#66563c;color:var(--orange)}
