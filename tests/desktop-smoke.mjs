@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import { createService } from '../lib/service.mjs';
 import { fixtureColor, viewport, writeFixturePmtiles } from './pmtiles-fixture.mjs';
-import { filterPoints } from '../src/map-filters.js';
+import { filterLevels, filterPoints, NO_LEVEL } from '../src/map-filters.js';
 
 const root = path.resolve('.');
 const output = path.join(root, 'test-output');
@@ -15,6 +15,7 @@ const mapPan = process.argv.includes('--map-pan');
 const mapInput = process.argv.includes('--map-input');
 const mapWheel = process.argv.includes('--map-wheel');
 const mapLayers = process.argv.includes('--map-layers');
+const mapLevels = process.argv.includes('--map-levels');
 const serverClock = process.argv.includes('--server-clock');
 const serverPoll = process.argv.includes('--server-poll');
 const mapBasemap = process.argv.includes('--map-basemap');
@@ -31,6 +32,12 @@ let layersObjects = null, layersSynthetic = false;
 const layerClasses = ['wall', 'roof', 'floor'];
 const layerPatterns = [/Build_Wall_8x4_01/, /Build_Roof_/, /Build_Foundation_8x2_01/, /Build_ConstructorMk1/];
 const layerSpots = [[-12000, -12000], [-12000, 12000], [12000, -12000], [12000, 12000]];
+let levelsObjects = null, levelsSynthetic = false;
+// Три маркера на разных высотах плюс четвёртый без отметки: шаг 6 м даёт три уровня, а «без уровня» скрытию не подлежит.
+const levelPatterns = [/Build_Wall_8x4_01/, /Build_Roof_/, /Build_Foundation_8x2_01/, /Build_ConstructorMk1/];
+const levelZ = [0, 1200, 2400, -100000];
+// Счёт бирюзовых пикселей вокруг маркера: общий для веток слоёв и уровней высот.
+const boxesScript = spots => `(()=>{const canvas=document.querySelector('.world-map.large canvas'),rect=canvas.getBoundingClientRect(),view=canvas.dataset.view.split(' ').map(Number),scale=Math.min(rect.width/view[2],rect.height/view[3]),ox=(rect.width-view[2]*scale)/2,oy=(rect.height-view[3]*scale)/2,ratio=canvas.width/rect.width,data=canvas.getContext('2d').getImageData(0,0,canvas.width,canvas.height).data;const teal=(px,py)=>{const i=(py*canvas.width+px)*4;return data[i+3]>0&&data[i+1]>=data[i+2];};return ${JSON.stringify(spots)}.map(([wx,wy])=>{const cx=Math.round(((wx-view[0])*scale+ox)*ratio),cy=Math.round(((wy-view[1])*scale+oy)*ratio);let painted=0;for(let dy=-16;dy<=16;dy+=1)for(let dx=-16;dx<=16;dx+=1){const px=cx+dx,py=cy+dy;if(px<0||py<0||px>=canvas.width||py>=canvas.height)continue;if(teal(px,py))painted++;}return {cx,cy,painted,centre:teal(cx,cy)};});})()`;
 // Ответ SSH-опроса подставляется целиком: ветка проверяет перевод времени сервера в пояс пользователя, а не работу ssh2.
 const clockEpoch = 1765000000123;
 let clockAnswer = 'ok';
@@ -54,7 +61,7 @@ const pollStatus = async () => {
   return fakeStatus();
 };
 const hash = buffer => crypto.createHash('sha256').update(buffer).digest('hex');
-const profileDirectory = path.join(output, mapAtlas ? 'map-atlas-profile' : mapBasemap ? 'map-basemap-profile' : mapLayers ? 'map-layers-profile' : serverPoll ? 'server-poll-profile' : serverClock ? 'server-clock-profile' : mapSelection ? 'map-selection-profile' : mapPan ? 'map-pan-profile' : mapInput ? 'map-input-profile' : mapWheel ? 'map-wheel-profile' : mapFixture ? 'map-fixture-profile' : 'desktop-profile');
+const profileDirectory = path.join(output, mapAtlas ? 'map-atlas-profile' : mapBasemap ? 'map-basemap-profile' : mapLayers ? 'map-layers-profile' : mapLevels ? 'map-levels-profile' : serverPoll ? 'server-poll-profile' : serverClock ? 'server-clock-profile' : mapSelection ? 'map-selection-profile' : mapPan ? 'map-pan-profile' : mapInput ? 'map-input-profile' : mapWheel ? 'map-wheel-profile' : mapFixture ? 'map-fixture-profile' : 'desktop-profile');
 await fs.mkdir(profileDirectory, { recursive: true });
 app.setPath('userData', profileDirectory);
 // Окно теста перекрывается другими, а скрытое окно Chromium перестаёт выдавать кадры — пиксельные проверки повисают на устаревшем рисунке.
@@ -94,6 +101,16 @@ ipcMain.handle('control:invoke', async (event, method, args) => {
       assert.ok(selectionMarkers[0]);
     }
     return { ...result, mapObjects: selectionMarkers, power: { ...result.power, edges: [] } };
+  }
+  if (mapLevels && method === 'loadSample') {
+    if (levelsSynthetic) {
+      const found = levelPatterns.map(pattern => result.mapObjects.find(item => pattern.test(item.typePath) && item.position));
+      assert.equal(found.filter(Boolean).length, levelPatterns.length, 'the sample save must contain a wall, a roof, a foundation and a machine');
+      levelsObjects = found.map((item, index) => ({ ...item, position: { ...item.position, x: layerSpots[index][0], y: layerSpots[index][1], z: levelZ[index] } }));
+    } else {
+      levelsObjects = result.mapObjects.filter(item => item.position);
+    }
+    return { ...result, mapObjects: levelsObjects, power: { ...result.power, edges: [] } };
   }
   if (mapLayers && method === 'loadSample') {
     if (layersSynthetic) {
@@ -498,12 +515,12 @@ try {
   if (mapLayers) {
     const report = {}; partial = report;
     const settle = () => evaluate('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(resolve, 150))))');
-    const caption = () => evaluate(`(()=>{const text=document.querySelector('.map-count').textContent;return {shown:+text.match(/[\\d\\s\\u00a0\\u202f]+/)[0].replace(/\\D/g,''),text};})()`);
+    const caption = () => evaluate(`(()=>{const text=document.querySelector('.map-count').textContent;return {shown:+text.split(' ')[0].split('').filter(ch=>ch>='0'&&ch<='9').join(''),text};})()`);
     const label = key => `Скрыть ${key === 'wall' ? 'стены' : key === 'roof' ? 'крыши' : 'пол'}`;
     // Считаем непустые пиксели вокруг каждого маркера: у фильтра нет права трогать чужой символ.
     // Строим только бирюзовые (зелёный канал не холоднее синего): сетка вида #36515c остаётся за кадром, и её линии не мешают сравнению.
     // Центр маркера проверяется поточечно: он нечувствителен к сдвигу вёрстки на пиксель, который меняет число пикселей по краям символа.
-    const boxes = () => evaluate(`(()=>{const canvas=document.querySelector('.world-map.large canvas'),rect=canvas.getBoundingClientRect(),view=canvas.dataset.view.split(' ').map(Number),scale=Math.min(rect.width/view[2],rect.height/view[3]),ox=(rect.width-view[2]*scale)/2,oy=(rect.height-view[3]*scale)/2,ratio=canvas.width/rect.width,data=canvas.getContext('2d').getImageData(0,0,canvas.width,canvas.height).data;const teal=(px,py)=>{const i=(py*canvas.width+px)*4;return data[i+3]>0&&data[i+1]>=data[i+2];};return ${JSON.stringify(layerSpots)}.map(([wx,wy])=>{const cx=Math.round(((wx-view[0])*scale+ox)*ratio),cy=Math.round(((wy-view[1])*scale+oy)*ratio);let painted=0;for(let dy=-16;dy<=16;dy+=1)for(let dx=-16;dx<=16;dx+=1){const px=cx+dx,py=cy+dy;if(px<0||py<0||px>=canvas.width||py>=canvas.height)continue;if(teal(px,py))painted++;}return {cx,cy,painted,centre:teal(cx,cy)};});})()`);
+    const boxes = () => evaluate(boxesScript(layerSpots));
     await click('nav [aria-label="Редактор карты"]');
     await wait("()=>!!document.querySelector('.world-map.large canvas')?.dataset.view && !!document.querySelector('.map-count')", 'map editor opened');
     report.real = { total: layersObjects.length, all: await caption(), toggles: [] };
@@ -565,6 +582,83 @@ try {
     report.quiet = quiet;
     console.log(JSON.stringify(report));
     await fs.writeFile(path.join(output, 'layers-result.json'), JSON.stringify(report, null, 2));
+    window.destroy(); app.exit(0); return;
+  }
+  if (mapLevels) {
+    const report = {}; partial = report;
+    const settle = () => evaluate('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(resolve, 150))))');
+    const caption = () => evaluate(`(()=>{const text=document.querySelector('.map-count').textContent;return {shown:+text.split(' ')[0].split('').filter(ch=>ch>='0'&&ch<='9').join(''),text};})()`);
+    const chips = () => evaluate(`(()=>[...document.querySelectorAll('.level-chip')].map(chip=>({text:chip.textContent,off:chip.classList.contains('off')})))()`);
+    const clickChip = index => evaluate(`(()=>{document.querySelectorAll('.level-chip')[${index}].click();return true})()`);
+    const selectOption = (selector, value) => evaluate(`(()=>{const el=document.querySelector(${JSON.stringify(selector)});Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype,'value').set.call(el,${JSON.stringify(String(value))});el.dispatchEvent(new Event('change',{bubbles:true}));})()`);
+    await click('nav [aria-label="Редактор карты"]');
+    await wait("()=>!!document.querySelector('.world-map.large canvas')?.dataset.view && !!document.querySelector('.map-count')", 'map editor opened');
+    await click('[aria-label="Показывать постройки по уровням"]');
+    await wait("()=>document.querySelectorAll('.level-chip').length", 'the level chips appeared');
+    report.real = { total: levelsObjects.length, chips: await chips(), note: await evaluate("(()=>document.querySelector('.map-levels-note')?.textContent??null)()") };
+    assert.ok(report.real.chips.length >= 3 && report.real.chips.length <= 24, `the whole map must offer a usable level list: ${report.real.chips.length}`);
+    if (report.real.chips.length === 24) assert.match(report.real.note, /показаны 24 самых населённых уровня из (\d+)/, `the cap must be explained: ${report.real.note}`);
+    // Провал между «сколько показал чип» и «сколько исчезло с карты» — это ровно та ошибка, которую фильтр делает незаметной.
+    const before = await caption();
+    await clickChip(0);
+    await settle();
+    const after = await caption();
+    report.firstLevel = { chip: report.real.chips[0], before: before.text, after: after.text, hidden: before.shown - after.shown };
+    assert.equal(report.firstLevel.hidden, +report.real.chips[0].text.match(/· ([\d\s\u00a0\u202f]+)$/)[1].replace(/\D/g, ''), 'the chip count must equal what the map dropped');
+    await screenshot('map-levels-real.png');
+    await clickChip(0);
+    await settle();
+    assert.equal((await caption()).shown, before.shown, 'returning the level must restore the caption');
+    levelsSynthetic = true;
+    await new Promise(resolve => { window.webContents.once('did-finish-load', resolve); window.webContents.reload(); });
+    await wait("()=>document.querySelector('.save-caption strong')?.textContent==='ShowYourKungfu'", 'the app reloaded with four markers');
+    await click('nav [aria-label="Редактор карты"]');
+    await wait("()=>!!document.querySelector('.world-map.large canvas')?.dataset.view", 'the isolated markers opened');
+    await click('[aria-label="Показывать постройки по уровням"]');
+    await wait("()=>document.querySelectorAll('.level-chip').length===3", 'three levels in the isolated view');
+    await settle();
+    report.levels = await chips();
+    assert.deepEqual(report.levels.map(chip => chip.text), ['24–30 м · 1', '12–18 м · 1', '0–6 м · 1'], 'the chips must list the three heights top down');
+    const boxes = () => evaluate(boxesScript(layerSpots));
+    const settledBoxes = async () => { await settle(); return boxes(); };
+    const levelDrift = 20;
+    await new Promise(resolve => setTimeout(resolve, 1200));
+    report.counts = await settledBoxes();
+    assert.ok(report.counts.every(cell => cell.centre && cell.painted > 20), `isolated markers painted almost nothing: ${JSON.stringify(report.counts)}`);
+    await clickChip(1);
+    report.hiddenMiddle = { cells: await settledBoxes(), caption: (await caption()).text };
+    assert.equal(report.hiddenMiddle.cells[1].centre, false, 'hiding the middle level left its marker painted');
+    assert.ok(report.hiddenMiddle.cells[1].painted < report.counts[1].painted - 10, 'hiding the middle level barely changed its marker');
+    assert.equal(report.hiddenMiddle.caption, '3 объекта · скрыто 1', `the caption must follow the level filter: ${report.hiddenMiddle.caption}`);
+    for (const other of [0, 2, 3]) {
+      assert.equal(report.hiddenMiddle.cells[other].centre, true, `hiding the middle level erased marker ${other}`);
+      assert.ok(Math.abs(report.hiddenMiddle.cells[other].painted - report.counts[other].painted) <= levelDrift, `hiding the middle level moved marker ${other}`);
+    }
+    await clickChip(1);
+    assert.ok((await settledBoxes()).every((cell, i) => cell.centre === report.counts[i].centre && Math.abs(cell.painted - report.counts[i].painted) <= levelDrift), 'returning the level did not restore the frame');
+    await selectOption('[aria-label="Шаг уровня"]', 300);
+    await wait("()=>[...document.querySelectorAll('.level-chip')].some(chip=>chip.textContent==='24–27 м · 1')", 'the step re-bucketed the levels');
+    report.step300 = await chips();
+    assert.deepEqual(report.step300.map(chip => chip.text), ['24–27 м · 1', '12–15 м · 1', '0–3 м · 1'], 'a finer step must split the same heights differently');
+    // Отметка «высота не задана» не принадлежит ни одному уровню: её нельзя спрятать ни одним чипом.
+    const sentinel = levelsObjects.findIndex(point => point.position.z < NO_LEVEL);
+    report.sentinel = { index: sentinel, z: levelsObjects[sentinel].position.z };
+    await clickChip(0);
+    await clickChip(1);
+    await clickChip(2);
+    await settle();
+    report.allHidden = { cells: await settledBoxes(), caption: (await caption()).text, chips: await chips() };
+    assert.ok(report.allHidden.cells.filter((cell, i) => i !== sentinel).every(cell => !cell.centre && cell.painted === 0), `hidden levels are still visible: ${JSON.stringify(report.allHidden.cells)}`);
+    assert.equal(report.allHidden.cells[sentinel].centre, true, 'the marker without a height must survive every level');
+    assert.equal(report.allHidden.caption, '1 объект · скрыто 3', `the caption must count the survivor: ${report.allHidden.caption}`);
+    await click('.map-levels-reset');
+    await settle();
+    report.restored = { caption: (await caption()).text, cells: await settledBoxes() };
+    assert.ok(report.restored.cells.every((cell, i) => cell.centre === report.counts[i].centre), 'showing all levels did not restore the markers');
+    await screenshot('map-levels.png');
+    assert.deepEqual(errors, []);
+    console.log(JSON.stringify(report));
+    await fs.writeFile(path.join(output, 'map-levels.json'), JSON.stringify(report, null, 2));
     window.destroy(); app.exit(0); return;
   }
   if (mapAtlas) {

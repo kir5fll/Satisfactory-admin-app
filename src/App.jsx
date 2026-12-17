@@ -2,10 +2,13 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Activity, ArrowDownToLine, ArrowUpRight, Box, Check, ChevronRight, CircuitBoard, Cpu, Crosshair, FileArchive, FolderOpen, Gauge, HardDrive, Layers, LockKeyhole, Map as MapIcon, Minus, Move, Network, Plus, RefreshCw, Search, Server, Settings, ShieldCheck, Terminal, Users, X, Zap } from 'lucide-react';
 import { invoke } from './bridge.js';
 import { createAtlasLayer } from './atlas-layer.js';
-import { filterPoints } from './map-filters.js';
+import { filterLevels, filterPoints, heightBands, LEVEL_STEPS } from './map-filters.js';
 
 const tabs = [{ id: 'overview', label: 'Пульт сервера', icon: Gauge }, { id: 'saves', label: 'Сохранения', icon: FileArchive }, { id: 'map', label: 'Редактор карты', icon: MapIcon }, { id: 'power', label: 'Энергосеть', icon: Zap }, { id: 'settings', label: 'Подключение', icon: Settings }];
 const fmt = n => Number.isFinite(n) ? new Intl.NumberFormat('ru-RU', { maximumFractionDigits: 1 }).format(n) : '—';
+// Отметки ниже нуля пишутся математическим минусом: дефис в «-90-84» неотличим от тире между границами пояса.
+const mLabel = value => (value < 0 ? '\u2212' : '') + Math.abs(value);
+const bandLabel = band => `${mLabel(Math.round(band.from / 100))}–${mLabel(Math.round(band.to / 100))} м`;
 const bytes = n => Number.isFinite(n) ? `${fmt(n / 1024 ** 3)} ГБ` : '—';
 const short = name => name?.split('.').at(-1)?.replace(/^Build_/, '').replace(/_C$/, '') || 'Объект';
 const objectsWord = n => n % 10 === 1 && n % 100 !== 11 ? 'объект' : n % 10 >= 2 && n % 10 <= 4 && (n % 100 < 10 || n % 100 >= 20) ? 'объекта' : 'объектов';
@@ -233,9 +236,10 @@ function WorldMap({ objects = [], edges = [], selected, onSelect, large = false,
   const [panning, setPanning] = useState(false);
   const [filter, setFilter] = useState('all');
   const [hidden, setHidden] = useState({ wall: false, roof: false, floor: false });
+  const [levels, setLevels] = useState({ on: false, step: 600, hidden: [] });
   const [basemapProgress, setBasemapProgress] = useState(0);
   const points = useMemo(() => objects.filter(o => o.position && (filter === 'all' || (filter === 'power' ? o.category === 'power' : o.category !== 'power'))), [objects, filter]);
-  const shown = useMemo(() => filterPoints(points, hidden), [points, hidden]);
+  const shown = useMemo(() => filterLevels(filterPoints(points, hidden), levels.step, levels.hidden), [points, hidden, levels]);
   const bounds = useMemo(() => {
     let low = Infinity, high = -Infinity, left = Infinity, right = -Infinity;
     for (const point of points) { const position = point.position; if (!position) continue; if (position.x < low) low = position.x; if (position.x > high) high = position.x; if (position.y < left) left = position.y; if (position.y > right) right = position.y; }
@@ -244,6 +248,12 @@ function WorldMap({ objects = [], edges = [], selected, onSelect, large = false,
     return { x: low + w / 2 - size / 2, y: left + h / 2 - size / 2, w: size, h: size };
   }, [points]);
   const view = `${bounds.x + bounds.w * (1 - 1 / zoom) / 2 + pan[0]} ${bounds.y + bounds.h * (1 - 1 / zoom) / 2 + pan[1]} ${bounds.w / zoom} ${bounds.h / zoom}`;
+  // Прямоугольник кадра нужен и для высотной лестницы: уровни считаются по тому, что видно, а не по всей карте.
+  // Квант в 20 м держит пересчёт лестницы на паузе между кадрами перетаскивания: 58 тысяч точек сканируются не каждый кадр.
+  const [vx, vy, vw, vh] = view.split(' ').map(value => Math.round(Number(value) / 2000));
+  const bands = useMemo(() => levels.on ? heightBands(points, { x: vx * 2000, y: vy * 2000, w: vw * 2000, h: vh * 2000 }, levels.step) : [], [levels.on, levels.step, points, vx, vy, vw, vh]);
+  // На обзоре всей карты уровней больше, чем помещается в строку: показываем самые населённые, порядок остаётся сверху вниз.
+  const shownBands = bands.length > 24 ? [...bands].sort((a, b) => b.count - a.count).slice(0, 24).sort((a, b) => b.index - a.index) : bands;
   const layer = large && basemapOn && basemap?.grid ? basemap : null;
   return <div className={`world-map ${large ? 'large' : ''} ${panning ? 'panning' : ''}`}>
     <div className="map-caption"><span><span className="live-dot orange" />КООРДИНАТЫ СОХРАНЕНИЯ</span><span className="map-count">{fmt(shown.length)} {objectsWord(shown.length)}{shown.length !== points.length && ` · скрыто ${fmt(points.length - shown.length)}`}</span></div>
@@ -251,6 +261,7 @@ function WorldMap({ objects = [], edges = [], selected, onSelect, large = false,
     {!points.length && <div className="map-empty">Откройте сохранение, чтобы увидеть постройки</div>}
     <div className="map-bottom"><div className="map-legend"><span><i />Постройки</span><span><i className="power" />Электрооборудование</span></div>{large && basemapOn && basemap?.grid && basemapProgress < 100 && <span className="basemap-progress">Рельеф {basemapProgress}%</span>}<span>{panning ? 'Перемещение · удерживайте левую кнопку мыши' : large ? 'Колесо — зум · Ctrl/Shift + колесо — сдвиг' : 'Условные обозначения · вид сверху'}</span></div>
     <div className="map-tools"><button aria-label="Увеличить карту" onClick={() => setZoom(z => Math.min(30, z * 1.5))}><Plus size={17} /></button><button aria-label="Уменьшить карту" onClick={() => setZoom(z => Math.max(.5, z / 1.5))}><Minus size={17} /></button><button aria-label="Показать всю карту" onClick={() => { setZoom(1); setPan([0, 0]); }}><Move size={16} /></button><button aria-label="Перемещать карту мышью" title="Перемещать карту левой кнопкой мыши" aria-pressed={panning} onClick={() => setPanning(value => !value)}><Crosshair size={16} /></button>{large && basemap?.available && <button aria-label="Подложка FICSIT Atlas" title="Рельеф из архива PMTiles под схемой построек" aria-pressed={basemapOn} disabled={!basemap.grid} onClick={onToggleBasemap}><Layers size={16} /></button>}</div>
+    {large && <div className="map-levels"><label className="map-levels-toggle"><input type="checkbox" aria-label="Показывать постройки по уровням" checked={levels.on} onChange={e => setLevels(value => ({ ...value, on: e.target.checked, hidden: [] }))} />По уровням</label>{levels.on && <select aria-label="Шаг уровня" value={levels.step} onChange={e => setLevels(value => ({ ...value, step: Number(e.target.value), hidden: [] }))}>{LEVEL_STEPS.map(step => <option key={step} value={step}>{step / 100} м</option>)}</select>}{levels.on && !bands.length && <span className="map-levels-note">в кадре нет построек с отметкой высоты</span>}{levels.on && shownBands.map(band => { const off = levels.hidden.includes(band.index); return <button type="button" key={band.index} className={`level-chip ${off ? 'off' : ''}`} aria-pressed={!off} aria-label={`${off ? 'Показать' : 'Скрыть'} уровень ${bandLabel(band)}`} onClick={() => setLevels(value => ({ ...value, hidden: off ? value.hidden.filter(index => index !== band.index) : [...value.hidden, band.index] }))}>{bandLabel(band)} · {fmt(band.count)}</button>; })}{levels.on && !!levels.hidden.length && <button type="button" className="map-levels-reset" onClick={() => setLevels(value => ({ ...value, hidden: [] }))}>показать все</button>}{levels.on && bands.length > shownBands.length && <span className="map-levels-note">показаны {shownBands.length} самых населённых уровня из {bands.length}</span>}</div>}
     {large && <div className="map-layers"><span>Скрыть</span>{[['wall', 'Стены'], ['roof', 'Крыши'], ['floor', 'Пол']].map(([key, label]) => <label key={key}><input type="checkbox" aria-label={`Скрыть ${label.toLowerCase()}`} checked={hidden[key]} onChange={e => setHidden(value => ({ ...value, [key]: e.target.checked }))} />{label}</label>)}</div>}
     {large && <label className="map-filter">Слой<select aria-label="Слой карты" value={filter} onChange={e => { setFilter(e.target.value); setPan([0, 0]); }}><option value="all">Все постройки</option><option value="power">Электрооборудование</option><option value="buildings">Остальные постройки</option></select></label>}
   </div>;

@@ -7,4 +7,13 @@
 .map-layers label{display:flex;align-items:center;gap:5px;cursor:pointer;color:#c5d6de}
 .map-layers input{width:13px;height:13px;padding:0}
 @media(max-width:600px){.map-layers{max-width:82%;flex-wrap:wrap}}
+.map-levels{position:absolute;bottom:121px;left:18px;right:60px;display:flex;flex-wrap:wrap;gap:6px;align-items:center;font-size:10px;color:var(--muted);max-height:150px;overflow-y:auto}
+.map-levels-toggle{display:flex;align-items:center;gap:5px;cursor:pointer;color:#c5d6de}
+.map-levels-toggle input{width:13px;height:13px;padding:0}
+.map-levels select{padding:5px 6px;font-size:10px}
+.level-chip{padding:4px 8px;font-size:10px;border-radius:11px;background:#213841}
+.level-chip.off{opacity:.5;text-decoration:line-through}
+.map-levels-reset{padding:4px 8px;font-size:10px;background:none;border-style:dashed}
+.map-levels-note{font-size:9px;color:#9fb6c0;background:#16262cd9;padding:3px 7px;border-radius:9px}
+@media(max-width:600px){.map-levels{right:56px;max-height:118px}}
 .last-check small{display:block;color:#7d949f;font-size:9px;letter-spacing:.2px;margin-top:6px;line-height:1.5}

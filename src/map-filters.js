@@ -15,3 +15,30 @@ export function filterPoints(points, hidden) {
   if (!wall && !roof && !floor) return points;
   return points.filter(point => !(wall && isWall(point.typePath)) && !(roof && isRoof(point.typePath)) && !(floor && isFloor(point.typePath)));
 }
+
+export const LEVEL_STEPS = [300, 600, 1200];
+// Отметка −100000 см в сохранениях — «высота не задана»: такие объекты не относятся ни к одному уровню.
+export const NO_LEVEL = -50000;
+export const levelIndex = (z, step) => Math.floor(z / step);
+
+// Уровни считаются по той части карты, которая сейчас в кадре: высотная лестница у скалы и у завода разная.
+export function heightBands(points, rect, step) {
+  const counts = new Map();
+  for (const point of points) {
+    const position = point.position, z = position?.z;
+    if (z === undefined || z < NO_LEVEL) continue;
+    if (position.x < rect.x || position.x > rect.x + rect.w || position.y < rect.y || position.y > rect.y + rect.h) continue;
+    const index = levelIndex(z, step);
+    counts.set(index, (counts.get(index) || 0) + 1);
+  }
+  return [...counts].sort((a, b) => b[0] - a[0]).map(([index, count]) => ({ index, count, from: index * step, to: (index + 1) * step }));
+}
+
+export function filterLevels(points, step, hidden) {
+  if (!hidden?.length) return points;
+  const off = new Set(hidden);
+  return points.filter(point => {
+    const z = point.position?.z;
+    return z === undefined || z < NO_LEVEL || !off.has(levelIndex(z, step));
+  });
+}

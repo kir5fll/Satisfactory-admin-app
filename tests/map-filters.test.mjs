@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { filterPoints, isFloor, isRoof, isWall, shortClass } from '../src/map-filters.js';
+import { filterLevels, filterPoints, heightBands, isFloor, isRoof, isWall, LEVEL_STEPS, shortClass } from '../src/map-filters.js';
 
 // Имена взяты из сохранений: по ним игрок понимает, что скрывает переключатель.
 test('короткое имя класса снимает префикс Build_ и суффикс _C', () => {
@@ -41,4 +41,39 @@ test('переключатели убирают только свой класс
   assert.deepEqual(filterPoints(points, { wall: true }).map(point => point.id), [2, 3, 4, 5]);
   assert.deepEqual(filterPoints(points, { roof: true, floor: true }).map(point => point.id), [1, 4, 5]);
   assert.deepEqual(filterPoints(points, { wall: true, roof: true, floor: true }).map(point => point.id), [4, 5]);
+});
+
+test('уровни считаются по кадру и сверху вниз', () => {
+  const rect = { x: 0, y: 0, w: 10000, h: 10000 };
+  const points = [
+    { id: 1, position: { x: 100, y: 100, z: 0 } },
+    { id: 2, position: { x: 200, y: 200, z: 300 } },
+    { id: 3, position: { x: 300, y: 300, z: 650 } },
+    { id: 4, position: { x: 400, y: 400, z: 700 } },
+    { id: 5, position: { x: 99999, y: 100, z: 600 } },
+    { id: 6, position: { x: 500, y: 500, z: -100000 } },
+    { id: 7, position: { x: 600, y: 600 } },
+  ];
+  assert.deepEqual(heightBands(points, rect, 600), [
+    { index: 1, count: 2, from: 600, to: 1200 },
+    { index: 0, count: 2, from: 0, to: 600 },
+  ]);
+  // Отрицательная отметка — отдельный уровень ниже нуля, а не «без уровня».
+  assert.deepEqual(heightBands([{ id: 1, position: { x: 0, y: 0, z: -700 } }], rect, 600), [{ index: -2, count: 1, from: -1200, to: -600 }]);
+  assert.deepEqual(heightBands([], rect, 600), []);
+  assert.deepEqual(LEVEL_STEPS, [300, 600, 1200]);
+});
+
+test('переключатель уровня убирает только свой пояс высот', () => {
+  const points = [
+    { id: 1, position: { x: 0, y: 0, z: 0 } },
+    { id: 2, position: { x: 0, y: 0, z: 500 } },
+    { id: 3, position: { x: 0, y: 0, z: 600 } },
+    { id: 4, position: { x: 0, y: 0, z: -100000 } },
+    { id: 5, position: { x: 0, y: 0 } },
+    { id: 6, typePath: 'x.Build_AssemblerMK2_C' },
+  ];
+  assert.equal(filterLevels(points, 600, []), points);
+  assert.deepEqual(filterLevels(points, 600, [0]).map(point => point.id), [3, 4, 5, 6]);
+  assert.deepEqual(filterLevels(points, 600, [0, 1]).map(point => point.id), [4, 5, 6]);
 });
