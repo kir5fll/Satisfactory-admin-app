@@ -15,6 +15,7 @@ const mapPan = process.argv.includes('--map-pan');
 const mapInput = process.argv.includes('--map-input');
 const mapWheel = process.argv.includes('--map-wheel');
 const mapLayers = process.argv.includes('--map-layers');
+const serverClock = process.argv.includes('--server-clock');
 const mapBasemap = process.argv.includes('--map-basemap');
 // Режим с настоящим архивом FICSIT Atlas: путь к скачанному .pmtiles передаётся аргументом, как ресурсы в packaged-save-smoke.
 const atlasArgument = process.argv.indexOf('--map-atlas');
@@ -29,8 +30,18 @@ let layersObjects = null, layersSynthetic = false;
 const layerClasses = ['wall', 'roof', 'floor'];
 const layerPatterns = [/Build_Wall_8x4_01/, /Build_Roof_/, /Build_Foundation_8x2_01/, /Build_ConstructorMk1/];
 const layerSpots = [[-12000, -12000], [-12000, 12000], [12000, -12000], [12000, 12000]];
+// Ответ SSH-опроса подставляется целиком: ветка проверяет перевод времени сервера в пояс пользователя, а не работу ssh2.
+const clockEpoch = 1765000000123;
+let clockAnswer = 'ok';
+const fakeStatus = () => ({
+  state: { Running: true, Status: 'running' },
+  container: { CPUPerc: '12.5%', MemUsage: '2 GiB / 8 GiB' },
+  host: { memoryTotal: 8e9, memoryUsed: 4e9, memoryAvailable: 3e9, diskTotal: 1e11, diskUsed: 4e10, load: 'up 3 days, 4:12' },
+  serverTime: clockAnswer === 'ok' ? { epochMs: clockEpoch, zone: 'UTC' } : null,
+  checkedAt: new Date(clockEpoch + (clockAnswer === 'ok' ? 900 : 0)).toISOString(),
+});
 const hash = buffer => crypto.createHash('sha256').update(buffer).digest('hex');
-const profileDirectory = path.join(output, mapAtlas ? 'map-atlas-profile' : mapBasemap ? 'map-basemap-profile' : mapLayers ? 'map-layers-profile' : mapSelection ? 'map-selection-profile' : mapPan ? 'map-pan-profile' : mapInput ? 'map-input-profile' : mapWheel ? 'map-wheel-profile' : mapFixture ? 'map-fixture-profile' : 'desktop-profile');
+const profileDirectory = path.join(output, mapAtlas ? 'map-atlas-profile' : mapBasemap ? 'map-basemap-profile' : mapLayers ? 'map-layers-profile' : serverClock ? 'server-clock-profile' : mapSelection ? 'map-selection-profile' : mapPan ? 'map-pan-profile' : mapInput ? 'map-input-profile' : mapWheel ? 'map-wheel-profile' : mapFixture ? 'map-fixture-profile' : 'desktop-profile');
 await fs.mkdir(profileDirectory, { recursive: true });
 app.setPath('userData', profileDirectory);
 // Окно теста перекрывается другими, а скрытое окно Chromium перестаёт выдавать кадры — пиксельные проверки повисают на устаревшем рисунке.
@@ -46,13 +57,15 @@ let window;
 // Тайлы подложки идут бинарным ответом IPC, поэтому ветка поднимает сервис как десктоп: настройки и диалоги подставлены, SSH не вызывается.
 const service = createService({
   root, preview: !(mapBasemap || mapAtlas), outputDirectory: output,
-  readSettings: async () => mapBasemap || mapAtlas ? { host: 'basemap.test', readOnly: true } : null, storeSettings: async () => {},
+  readSettings: async () => mapBasemap || mapAtlas ? { host: 'basemap.test', readOnly: true } : serverClock ? { host: 'clock.test', readOnly: true } : null, storeSettings: async () => {},
   chooseOpen: async () => original, chooseExport: async name => path.join(output, name),
   chooseBasemap: async () => mapAtlas ? atlasArchive : basemapArchive, readBasemap: async () => storedBasemap, storeBasemap: async file => { storedBasemap = file; },
   openBasemapSite: () => { basemapSiteOpened += 1; },
 });
 ipcMain.handle('control:invoke', async (event, method, args) => {
   if (event.sender !== window.webContents || event.senderFrame !== window.webContents.mainFrame) throw new Error('Invalid IPC source');
+  if (serverClock && method === 'status') return fakeStatus();
+  if (serverClock && method === 'game') return { serverGameState: { numConnectedPlayers: 2, playerLimit: 4, averageTickRate: 60.1, isGamePaused: false } };
   const result = await service.invoke(method, args);
   if (mapSelection && method === 'loadSample') {
     if (selectionPhase.startsWith('overlap')) {
@@ -387,6 +400,33 @@ try {
     report.performance = await evaluate(`(async()=>{const invoke=window.desktop.invoke,mark=async(label,action)=>{const t0=performance.now();await action();return [label,Math.round(performance.now()-t0)];};const out=[];await invoke('listObjects',{search:'Build',page:0});out.push(await mark('listObjects first',()=>invoke('listObjects',{search:'Build',page:0})));out.push(await mark('listObjects warm',async()=>{for(let i=0;i<5;i+=1)await invoke('listObjects',{search:'Build',page:0});}));out[1][1]=Math.round(out[1][1]/5);out.push(await mark('getObject',()=>invoke('getObject',{id:document.querySelector('.map-object-fallback .object-row')?.dataset.objectId})));const target=await invoke('getObject',{id:document.querySelector('.map-object-fallback .object-row')?.dataset.objectId});const redraw=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>setTimeout(resolve,30))));let editReplyMs=null,editFrameMs=null;if(target?.position){const shift=async delta=>{const t=performance.now();const reply=await invoke('editObject',{id:target.id,position:{x:target.position.x+delta,y:target.position.y,z:target.position.z}});const kb=Math.round(JSON.stringify(reply).length/1024);return [Math.round(performance.now()-t),kb];};const applied=await shift(1000);out.push(['editObject ms/kb',applied[0]+' / '+applied[1]]);const t3=performance.now();await redraw();editFrameMs=Math.round(performance.now()-t3);await shift(-1000);const t4=performance.now();await redraw();out.push(['edit repaint ms',Math.round(performance.now()-t4)]);}const canvas=document.querySelector('.world-map.large canvas');const frames=[];document.querySelector('[aria-label="Увеличить карту"]').click();const t0=performance.now();await redraw();frames.push(Math.round(performance.now()-t0));document.querySelector('[aria-label="Уменьшить карту"]').click();const t1=performance.now();await redraw();frames.push(Math.round(performance.now()-t1));const direct=[];for(let round=0;round<3;round+=1){const t2=performance.now();document.querySelector('[aria-label=\"Перемещать карту мышью\"]').click();await redraw();direct.push(Math.round(performance.now()-t2));}return {calls:out,editFrameMs,mapFrameMs:frames,paintFrameMs:direct};})()`);
     console.log(JSON.stringify(report));
     await screenshot('map-input.png');
+    window.destroy(); app.exit(0); return;
+  }
+  if (serverClock) {
+    const report = {}; partial = report;
+    const localTime = new Date(clockEpoch).toLocaleTimeString('ru-RU');
+    const zone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+    const strip = () => evaluate(`(()=>[...document.querySelectorAll('.last-check')].map(block=>({title:block.querySelector('span')?.textContent??null,clock:block.querySelector('strong')?.textContent??null,note:block.querySelector('small')?.textContent??null})))()`);
+    await wait("()=>!document.querySelector('.busy-bar')", 'the boot work finished');
+    await click('.heading-actions button.primary');
+    await wait("()=>document.querySelectorAll('.last-check').length===2", 'the server clock appeared');
+    report.strip = await strip();
+    assert.equal(report.strip[0].title, 'Последний запрос');
+    assert.equal(report.strip[1].title, 'Время сервера у вас');
+    assert.equal(report.strip[1].clock, localTime, `the server clock must be rendered in the local zone ${zone}`);
+    assert.ok(report.strip[1].note.includes(zone), `the note must name the user zone: ${report.strip[1].note}`);
+    assert.match(report.strip[1].note, /на сервере UTC/);
+    assert.match(report.strip[1].note, /разница \+1 c/);
+    await screenshot('server-clock.png');
+    clockAnswer = 'missing';
+    await wait("()=>!document.querySelector('.busy-bar')", 'the second poll finished');
+    await click('.heading-actions button.primary');
+    await wait("()=>document.querySelectorAll('.last-check').length===1", 'the clock block disappears without server data');
+    report.withoutClock = await strip();
+    assert.equal(report.withoutClock[0].note, null, 'the request time block must stay as it was');
+    assert.deepEqual(errors, []);
+    console.log(JSON.stringify(report));
+    await fs.writeFile(path.join(output, 'server-clock.json'), JSON.stringify(report, null, 2));
     window.destroy(); app.exit(0); return;
   }
   if (mapLayers) {

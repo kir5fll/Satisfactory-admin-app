@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
-import { changePlayerLimit, ServerClient, UPDATE_STEPS, quote, validateProfile } from '../lib/server.mjs';
+import { changePlayerLimit, parseServerTime, ServerClient, UPDATE_STEPS, quote, validateProfile } from '../lib/server.mjs';
 
 test('stale authentication results cannot transfer a token to a new server', async () => {
   let current = { ...profile, adminPassword: 'synthetic' }, resolve;
@@ -60,4 +60,37 @@ test('SSH command stream errors reject the operation without waiting for timeout
   const stream = new EventEmitter(); stream.stderr = new EventEmitter();
   const ssh = { exec(_command, callback) { callback(null, stream); queueMicrotask(() => stream.emit('error', new Error('synthetic channel error'))); } };
   await assert.rejects(client.exec(ssh, 'synthetic command'), /synthetic channel error/);
+});
+test('server clock is parsed from the date command and never breaks the rest of status', async () => {
+  const answer = command => {
+    if (command.startsWith('sudo -n docker inspect')) return JSON.stringify({ Running: true, Status: 'running' });
+    if (command.startsWith('sudo -n docker stats')) return JSON.stringify({ CPUPerc: '1.0%', MemUsage: '1GiB / 2GiB' });
+    if (command.startsWith('LC_ALL=C free')) return 'Mem: 8000 4000 3000 100 1000 3500';
+    if (command.startsWith('LC_ALL=C df')) return 'Filesystem 1B-blocks Used Available Use% Mounted\n/dev/sda1 100000 40000 60000 40% /';
+    if (command.startsWith('LC_ALL=C uptime')) return 'up 1 day, 2:03';
+    if (command === 'date -u +%s%3N; date +%Z') return '1765000000123\nUTC';
+    throw new Error(`unexpected command: ${command}`);
+  };
+  const commands = [];
+  const client = new ServerClient(() => profile);
+  client.withSSH = fn => fn({});
+  client.exec = async (_ssh, command) => { commands.push(command); return answer(command); };
+  const status = await client.status();
+  assert.deepEqual(status.serverTime, { epochMs: 1765000000123, zone: 'UTC' });
+  assert.ok(commands.includes('date -u +%s%3N; date +%Z'), 'the clock command must be part of the single SSH session');
+  assert.equal(status.host.memoryAvailable, 3500);
+  const broken = new ServerClient(() => profile);
+  broken.withSSH = fn => fn({});
+  broken.exec = async (_ssh, command) => { if (command.startsWith('date')) throw new Error('нет команды date'); return answer(command); };
+  assert.equal((await broken.status()).serverTime, null, 'a failing clock command must not fail the whole status');
+});
+test('server clock parser rejects anything that is not an epoch', () => {
+  assert.deepEqual(parseServerTime('1765000000123\nEurope/Moscow'), { epochMs: 1765000000123, zone: 'Europe/Moscow' });
+  assert.equal(parseServerTime('%3N\nUTC'), null, 'busybox date prints the directive literally');
+  assert.equal(parseServerTime(''), null);
+  assert.equal(parseServerTime(undefined), null);
+  assert.equal(parseServerTime('1765000000123').zone, null);
+  assert.equal(parseServerTime('1765000000.123\nUTC'), null, 'seconds with a fraction are not milliseconds');
+  assert.deepEqual(parseServerTime('0\nUTC'), { epochMs: 0, zone: 'UTC' });
+  assert.deepEqual(parseServerTime('1765000000123\n../../etc'), { epochMs: 1765000000123, zone: null }, 'the zone label is display text only');
 });

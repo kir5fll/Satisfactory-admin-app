@@ -12,7 +12,7 @@ npm run build      # сборка renderer-бандла в dist/
 npm run dist       # сборка + портативный EXE в release/
 ```
 
-Пиксельные проверки интерфейса (карта, выбор объекта, колесо мыши, подложка рельефа) запускаются отдельными флагами: `npx electron tests/desktop-smoke.mjs --map-pan`, `--map-wheel`, `--map-selection`, `--map-fixture`, `--map-input`, `--map-layers`, `--map-basemap`, `--map-atlas <файл .pmtiles>` (последний требует скачанный архив FICSIT Atlas). Проверка собранного пакета: `npx electron tests/packaged-save-smoke.mjs <resources>`.
+Пиксельные проверки интерфейса (карта, выбор объекта, колесо мыши, подложка рельефа, время сервера) запускаются отдельными флагами: `npx electron tests/desktop-smoke.mjs --map-pan`, `--map-wheel`, `--map-selection`, `--map-fixture`, `--map-input`, `--map-layers`, `--server-clock`, `--map-basemap`, `--map-atlas <файл .pmtiles>` (последний требует скачанный архив FICSIT Atlas). Проверка собранного пакета: `npx electron tests/packaged-save-smoke.mjs <resources>`.
 
 Каталог сборки staging-файлов в дереве проекта на этой машине блокируется процессом редактора, поэтому портативную сборку направляют во временную папку и готовый EXE копируют в `release/` без перезаписи:
 
@@ -27,6 +27,7 @@ npx electron-builder --win portable --config.directories.output=<временн�
 Два независимых канала, оба описаны в [lib/server.mjs](lib/server.mjs):
 
 - **SSH** — `docker inspect`, `docker stats --no-stream`, `free -b`, `df -B1 /`, `uptime` и три команды обновления (`docker stop`, `docker compose pull`, `docker compose up -d`). Подключение по паролю с обязательной сверкой отпечатка хоста (`hostVerifier`, SHA-256), команды выполняются через `sudo -n`, то есть без интерактивного ввода пароля.
+- **Время сервера** — тем же SSH-сеансом выполняется `date -u +%s%3N; date +%Z`. На странице состояния серверное время показывается переведённым в часовой пояс машины, с подписью пояса сервера и ориентировочной разницей часов (в неё входит время самого запроса). Если команда времени не удалась, остальные показатели остаются: часы просто не отображаются.
 - **HTTP API выделенного сервера** — `POST https://<хост>:7777/api/v1` с телом `{ function, data }` и Bearer-токеном, полученным в `PasswordLogin`; далее `QueryServerState`, `EnumerateSessions`, `DownloadSaveGame`. Это собственный API игры, библиотекой он не подключается — запросы собраны на встроенном модуле `node:https`.
 
 Ссылки на описания серверной части — это документация, а не зависимости; доступность обеих проверена:
